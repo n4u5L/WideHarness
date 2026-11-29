@@ -1,0 +1,13 @@
+<resources>
+    <string name="assistant_page_tab_basic">基础设定</string>
+    <string name="assistant_page_tab_local_tools">本地工具</string>
+    <string name="assistant_page_tab_mcp">MCP</string>
+    <string name="assistant_page_tab_memory">记忆</string>
+    <string name="assistant_page_tab_prompt">提示词</string>
+    <string name="assistant_page_tab_request">自定义请求</string>
+    <string name="chat_page_new_chat">新聊天</string>
+    <string name="favorite_page_title">收藏</string>
+    <string name="history_page_title">聊天历史</string>
+    <string name="settings">设置</string>
+    <string name="translator_page_title">翻译</string>
+</resources>

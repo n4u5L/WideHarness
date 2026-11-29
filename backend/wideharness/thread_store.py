@@ -1,0 +1,447 @@
+"""SQLite storage for thread metadata, turn context and ordered conversation items."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterable, Iterator
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from .conversation_codec import decode_item, encode_item
+from .model_client import AssistantMessage, ConversationItem, TurnInterrupted, UserMessage
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS threads (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL DEFAULT '',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    reasoning_level TEXT,
+    cwd TEXT,
+    session_id TEXT,
+    shell_tools INTEGER,
+    forked_from TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL CHECK (length(trim(name)) > 0)
+);
+CREATE TABLE IF NOT EXISTS thread_workspaces (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS workspace_threads ON thread_workspaces(workspace_id, thread_id);
+CREATE TABLE IF NOT EXISTS turns (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    context TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    outcome TEXT,
+    PRIMARY KEY (thread_id, id)
+);
+CREATE INDEX IF NOT EXISTS open_turns ON turns(thread_id, id) WHERE finished_at IS NULL;
+CREATE TABLE IF NOT EXISTS pending_inputs (
+    seq INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    display TEXT,
+    UNIQUE (thread_id, message_id),
+    FOREIGN KEY (thread_id, turn_id) REFERENCES turns(thread_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS turn_pending_inputs ON pending_inputs(thread_id, turn_id, seq);
+CREATE TABLE IF NOT EXISTS sampling_steps (
+    seq INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    context TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (thread_id, turn_id) REFERENCES turns(thread_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS turn_steps ON sampling_steps(thread_id, turn_id, seq);
+CREATE TABLE IF NOT EXISTS messages (
+    seq INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    turn_id TEXT,
+    role TEXT NOT NULL,
+    display TEXT,
+    search_text TEXT NOT NULL DEFAULT '',
+    favorite INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, id),
+    FOREIGN KEY (thread_id, turn_id) REFERENCES turns(thread_id, id)
+);
+CREATE INDEX IF NOT EXISTS thread_messages ON messages(thread_id, seq);
+CREATE INDEX IF NOT EXISTS favorite_messages ON messages(thread_id, seq) WHERE favorite = 1;
+CREATE TABLE IF NOT EXISTS items (
+    seq INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    message_seq INTEGER NOT NULL REFERENCES messages(seq) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS thread_items ON items(thread_id, seq);
+CREATE INDEX IF NOT EXISTS message_items ON items(message_seq, seq);
+"""
+
+
+def _timestamp() -> str:
+    return datetime.now().isoformat(timespec="microseconds")
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+class ThreadStore:
+    """Own the database connection on the backend event loop."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path)
+        self._db.row_factory = sqlite3.Row
+        try:
+            self._db.create_function("casefold", 1, str.casefold, deterministic=True)
+            self._db.execute("PRAGMA foreign_keys = ON")
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.executescript(_SCHEMA)
+        except BaseException:
+            self._db.close()
+            raise
+
+    def close(self) -> None:
+        self._db.close()
+
+    def thread(self, thread_id: str) -> dict[str, Any] | None:
+        row = self._db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def threads(self) -> Iterator[dict[str, Any]]:
+        for row in self._db.execute(
+            """SELECT threads.id, title, pinned, reasoning_level, membership.workspace_id, (
+                   SELECT substr(search_text, 1, 72) FROM messages WHERE thread_id = threads.id
+                   AND search_text <> '' ORDER BY seq DESC LIMIT 1
+               ) AS preview FROM threads LEFT JOIN thread_workspaces AS membership ON membership.thread_id = threads.id
+               ORDER BY threads.seq DESC""",
+        ):
+            yield dict(row)
+
+    def workspaces(self) -> Iterator[dict[str, Any]]:
+        for row in self._db.execute("SELECT id, name FROM workspaces ORDER BY seq"):
+            yield dict(row)
+
+    def save_workspace(self, workspace_id: str, name: str) -> None:
+        if not isinstance(workspace_id, str) or not workspace_id.strip():
+            raise ValueError("工作区 ID 不能为空")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("工作区名称不能为空")
+        with self._db:
+            self._db.execute(
+                """INSERT INTO workspaces (id, name) VALUES (?, ?)
+                   ON CONFLICT(id) DO UPDATE SET name = excluded.name""",
+                (workspace_id, name.strip()),
+            )
+
+    def delete_workspace(self, workspace_id: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
+
+    def move_thread(self, thread_id: str, workspace_id: str | None) -> None:
+        with self._db:
+            if self._db.execute("SELECT 1 FROM threads WHERE id = ?", (thread_id,)).fetchone() is None:
+                raise ValueError("对话不存在")
+            if workspace_id is None:
+                self._db.execute("DELETE FROM thread_workspaces WHERE thread_id = ?", (thread_id,))
+            else:
+                self._assign_workspace(thread_id, workspace_id)
+
+    def _assign_workspace(self, thread_id: str, workspace_id: str) -> None:
+        if self._db.execute("SELECT 1 FROM workspaces WHERE id = ?", (workspace_id,)).fetchone() is None:
+            raise ValueError("工作区不存在")
+        self._db.execute(
+            """INSERT INTO thread_workspaces (thread_id, workspace_id) VALUES (?, ?)
+               ON CONFLICT(thread_id) DO UPDATE SET workspace_id = excluded.workspace_id""",
+            (thread_id, workspace_id),
+        )
+
+    def find_messages(self, query: str | None) -> Iterator[dict[str, Any]]:
+        if query is None:
+            condition, params = "favorite = 1", ()
+        else:
+            condition, params = "instr(casefold(search_text), ?) > 0", (query.casefold(),)
+        sql = f"""SELECT thread_id, id, substr(search_text, 1, 110) AS preview
+                  FROM messages WHERE {condition} ORDER BY thread_id, seq"""
+        for row in self._db.execute(sql, params):
+            yield dict(row)
+
+    def _ensure_thread(self, thread_id: str, workspace_id: str | None) -> None:
+        inserted = self._db.execute(
+            "INSERT INTO threads (id, created_at) VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
+            (thread_id, _timestamp()),
+        )
+        if inserted.rowcount and workspace_id is not None:
+            self._assign_workspace(thread_id, workspace_id)
+
+    def _ensure_message(self, thread_id: str, message_id: str, turn_id: str | None, role: str) -> int:
+        self._db.execute(
+            """INSERT INTO messages (thread_id, id, turn_id, role, created_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(thread_id, id) DO NOTHING""",
+            (thread_id, message_id, turn_id, role, _timestamp()),
+        )
+        row = self._db.execute(
+            "SELECT seq, role FROM messages WHERE thread_id = ? AND id = ?", (thread_id, message_id),
+        ).fetchone()
+        if row["role"] != role:
+            raise ValueError("message ID belongs to a different role")
+        return row["seq"]
+
+    def _insert_item(self, thread_id: str, message_seq: int, item: ConversationItem) -> None:
+        kind, data = encode_item(item)
+        self._db.execute(
+            "INSERT INTO items (thread_id, message_seq, kind, data, created_at) VALUES (?, ?, ?, ?, ?)",
+            (thread_id, message_seq, kind, _json(data), _timestamp()),
+        )
+
+    def begin_turn(
+        self, thread_id: str, turn_id: str, *, context: dict[str, Any], user_input: UserMessage,
+        display: dict[str, Any] | None = None, title: str = "", reasoning_level: str | None = None,
+        workspace_id: str | None = None,
+    ) -> None:
+        with self._db:
+            self._ensure_thread(thread_id, workspace_id)
+            self._db.execute(
+                """UPDATE threads SET title = CASE WHEN title = '' THEN ? ELSE title END,
+                   reasoning_level = coalesce(?, reasoning_level), cwd = ?, session_id = ?, shell_tools = ?
+                   WHERE id = ?""",
+                (title, reasoning_level, context["cwd"], context["session_id"], context["shell_tools"], thread_id),
+            )
+            self._db.execute(
+                "INSERT INTO turns (thread_id, id, context, started_at) VALUES (?, ?, ?, ?)",
+                (thread_id, turn_id, _json(context), _timestamp()),
+            )
+            self._insert_user_message(thread_id, turn_id, user_input, _json(display) if display is not None else None)
+
+    def _insert_user_message(
+        self, thread_id: str, turn_id: str, message: UserMessage, display: str | None,
+    ) -> None:
+        row = self._db.execute(
+            """INSERT INTO messages (thread_id, id, turn_id, role, display, search_text, created_at)
+               VALUES (?, ?, ?, 'user', ?, ?, ?)""",
+            (thread_id, message.message_id or uuid4().hex, turn_id, display, message.text, _timestamp()),
+        )
+        self._insert_item(thread_id, row.lastrowid, message)
+
+    def queue_input(self, thread_id: str, turn_id: str, message: UserMessage) -> bool:
+        display = _json(message.display) if message.display is not None else None
+        with self._db:
+            existing = self._db.execute(
+                """SELECT turn_id, search_text, display FROM messages WHERE thread_id = ? AND id = ? AND role = 'user'
+                   UNION ALL SELECT turn_id, text, display FROM pending_inputs WHERE thread_id = ? AND message_id = ?""",
+                (thread_id, message.message_id, thread_id, message.message_id),
+            ).fetchone()
+            if existing is not None:
+                if tuple(existing) != (turn_id, message.text, display):
+                    raise ValueError("message ID was reused with different input")
+                return False
+            self._db.execute(
+                """INSERT INTO pending_inputs (thread_id, turn_id, message_id, text, display)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (thread_id, turn_id, message.message_id, message.text, display),
+            )
+        return True
+
+    def append(
+        self, thread_id: str, turn_id: str, items: Iterable[ConversationItem], *, assistant_id: str | None = None,
+    ) -> None:
+        with self._db:
+            for item in items:
+                if isinstance(item, UserMessage):
+                    if item.message_id is not None:
+                        pending = self._db.execute(
+                            "DELETE FROM pending_inputs WHERE thread_id = ? AND turn_id = ? AND message_id = ? RETURNING display",
+                            (thread_id, turn_id, item.message_id),
+                        ).fetchone()
+                        if pending is not None:
+                            self._insert_user_message(thread_id, turn_id, item, pending[0])
+                    else:
+                        self._insert_user_message(thread_id, turn_id, item, None)
+                    continue
+                message_seq = self._ensure_message(thread_id, assistant_id or turn_id, turn_id, "assistant")
+                self._insert_item(thread_id, message_seq, item)
+                if isinstance(item, AssistantMessage) and item.text:
+                    self._db.execute(
+                        """UPDATE messages SET search_text = CASE WHEN search_text = '' THEN ?
+                           ELSE search_text || char(10) || ? END WHERE seq = ?""", (item.text, item.text, message_seq),
+                    )
+
+    def record_sampling_step(self, thread_id: str, turn_id: str, context: dict[str, Any]) -> None:
+        with self._db:
+            self._db.execute(
+                "INSERT INTO sampling_steps (thread_id, turn_id, context, created_at) VALUES (?, ?, ?, ?)",
+                (thread_id, turn_id, _json(context), _timestamp()),
+            )
+
+    def finish_turn(self, thread_id: str, turn_id: str, outcome: dict[str, Any]) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE turns SET finished_at = ?, outcome = ? WHERE thread_id = ? AND id = ?",
+                (_timestamp(), _json(outcome), thread_id, turn_id),
+            )
+
+    def recover_thread(self, thread_id: str) -> None:
+        """Settle the tail of a cold-resumed thread before starting its next turn."""
+        with self._db:
+            self._close_unfinished_turns(thread_id, "worker_exit")
+
+    def _close_unfinished_turns(self, thread_id: str, reason: str) -> None:
+        turns = self._db.execute(
+            "SELECT id FROM turns WHERE thread_id = ? AND finished_at IS NULL ORDER BY rowid", (thread_id,),
+        ).fetchall()
+        for (turn_id,) in turns:
+            message_seq = self._ensure_message(thread_id, turn_id, turn_id, "assistant")
+            self._insert_item(thread_id, message_seq, TurnInterrupted())
+            for pending in self._db.execute(
+                "SELECT message_id, text, display FROM pending_inputs WHERE thread_id = ? AND turn_id = ? ORDER BY seq",
+                (thread_id, turn_id),
+            ).fetchall():
+                self._insert_user_message(thread_id, turn_id, UserMessage(pending["text"], pending["message_id"]),
+                                          pending["display"])
+            self._db.execute("DELETE FROM pending_inputs WHERE thread_id = ? AND turn_id = ?", (thread_id, turn_id))
+            self._db.execute(
+                "UPDATE turns SET finished_at = ?, outcome = ? WHERE thread_id = ? AND id = ?",
+                (_timestamp(), _json({"event": "turn_cancelled", "reason": reason}), thread_id, turn_id),
+            )
+
+    def history_since(self, thread_id: str, after: int) -> Iterator[tuple[int, ConversationItem]]:
+        for seq, kind, data in self._db.execute(
+            "SELECT seq, kind, data FROM items WHERE thread_id = ? AND seq > ? ORDER BY seq", (thread_id, after),
+        ):
+            yield seq, decode_item(kind, json.loads(data))
+
+    def messages(self, thread_id: str) -> Iterator[dict[str, Any]]:
+        for row in self._db.execute(
+            "SELECT seq, id, role, display, favorite, created_at FROM messages WHERE thread_id = ? ORDER BY seq",
+            (thread_id,),
+        ):
+            message = dict(row)
+            if row["display"] is not None:
+                message["display"] = json.loads(row["display"])
+            yield message
+
+    def display_items(self, message_seq: int) -> Iterator[ConversationItem]:
+        for kind, data in self._db.execute(
+            """SELECT kind, data FROM items WHERE message_seq = ?
+               AND kind IN ('user', 'assistant', 'tool_call', 'tool_output') ORDER BY seq""", (message_seq,),
+        ):
+            yield decode_item(kind, json.loads(data))
+
+    def save_message(
+        self, thread_id: str, display: dict[str, Any], text: str, *, title: str = "", workspace_id: str | None = None,
+    ) -> None:
+        role = display["role"]
+        if role not in ("user", "assistant"):
+            raise ValueError("unsupported conversation message role")
+        with self._db:
+            self._ensure_thread(thread_id, workspace_id)
+            self._db.execute("UPDATE threads SET title = ? WHERE id = ? AND title = ''", (title, thread_id))
+            message_seq = self._ensure_message(thread_id, display["id"], None, role)
+            self._db.execute("UPDATE messages SET display = ?, search_text = ? WHERE seq = ?",
+                             (_json(display), text, message_seq))
+            item = UserMessage(text) if role == "user" else AssistantMessage(text)
+            first = self._db.execute(
+                "SELECT seq FROM items WHERE message_seq = ? ORDER BY seq LIMIT 1", (message_seq,),
+            ).fetchone()
+            if first is None:
+                self._insert_item(thread_id, message_seq, item)
+            else:
+                kind, data = encode_item(item)
+                self._db.execute("UPDATE items SET kind = ?, data = ? WHERE seq = ?", (kind, _json(data), first[0]))
+                self._db.execute("DELETE FROM items WHERE message_seq = ? AND seq > ?", (message_seq, first[0]))
+
+    def update_thread(self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE threads SET title = ?, pinned = ?, reasoning_level = ? WHERE id = ?",
+                (title, pinned, reasoning_level, thread_id),
+            )
+
+    def set_favorite(self, thread_id: str, message_id: str, favorite: bool) -> None:
+        with self._db:
+            updated = self._db.execute(
+                "UPDATE messages SET favorite = ? WHERE thread_id = ? AND id = ?", (favorite, thread_id, message_id),
+            )
+            if updated.rowcount == 0:
+                raise ValueError("消息尚未保存")
+
+    def delete_message(self, thread_id: str, message_id: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM messages WHERE thread_id = ? AND id = ?", (thread_id, message_id))
+
+    def delete_thread(self, thread_id: str) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
+
+    def fork(self, source: str, target: str, message_id: str) -> None:
+        with self._db:
+            boundary = self._db.execute(
+                "SELECT seq FROM messages WHERE thread_id = ? AND id = ?", (source, message_id),
+            ).fetchone()
+            if boundary is None:
+                raise ValueError("unknown fork message")
+            self._db.execute(
+                """INSERT INTO threads (id, title, pinned, reasoning_level, cwd, session_id, shell_tools,
+                   forked_from, created_at)
+                   SELECT ?, title, pinned, reasoning_level, cwd, ?, shell_tools, id, ? FROM threads WHERE id = ?""",
+                (target, target, _timestamp(), source),
+            )
+            self._db.execute(
+                """INSERT INTO thread_workspaces (thread_id, workspace_id)
+                   SELECT ?, workspace_id FROM thread_workspaces WHERE thread_id = ?""",
+                (target, source),
+            )
+            self._db.execute(
+                """INSERT INTO turns (thread_id, id, context, started_at, finished_at, outcome)
+                   SELECT ?, id, context, started_at, finished_at, outcome FROM turns WHERE thread_id = ?
+                   AND id IN (SELECT turn_id FROM messages WHERE thread_id = ? AND seq <= ?)""",
+                (target, source, source, boundary[0]),
+            )
+            self._db.execute(
+                """INSERT INTO messages (thread_id, id, turn_id, role, display, search_text, favorite, created_at)
+                   SELECT ?, id, turn_id, role, display, search_text, favorite, created_at FROM messages
+                   WHERE thread_id = ? AND seq <= ? ORDER BY seq""", (target, source, boundary[0]),
+            )
+            self._db.execute(
+                """INSERT INTO items (thread_id, message_seq, kind, data, created_at)
+                   SELECT ?, dest.seq, item.kind, item.data, item.created_at FROM items item
+                   JOIN messages origin ON origin.seq = item.message_seq
+                   JOIN messages dest ON dest.thread_id = ? AND dest.id = origin.id
+                   WHERE item.thread_id = ? AND origin.seq <= ? ORDER BY item.seq""",
+                (target, target, source, boundary[0]),
+            )
+            self._db.execute(
+                """INSERT INTO sampling_steps (thread_id, turn_id, context, created_at)
+                   SELECT ?, step.turn_id, step.context, step.created_at FROM sampling_steps step
+                   JOIN (
+                       SELECT message.turn_id, max(item.created_at) AS last_item FROM messages message
+                       JOIN items item ON item.message_seq = message.seq
+                       WHERE message.thread_id = ? AND message.role = 'assistant' GROUP BY message.turn_id
+                   ) AS cutoff ON cutoff.turn_id = step.turn_id AND step.created_at <= cutoff.last_item
+                   WHERE step.thread_id = ? ORDER BY step.seq""",
+                (target, target, source),
+            )
+            self._db.execute(
+                """UPDATE turns SET finished_at = NULL, outcome = NULL WHERE thread_id = ?
+                   AND EXISTS (SELECT 1 FROM messages WHERE thread_id = ? AND turn_id = turns.id AND seq > ?)""",
+                (target, source, boundary[0]),
+            )
+            self._close_unfinished_turns(target, "fork_boundary")

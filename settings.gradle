@@ -1,0 +1,10 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+include ':app', ':termux-shared', ':terminal-emulator', ':terminal-view'
+include ':frontend:app', ':frontend:components', ':frontend:material3', ':frontend:ui'

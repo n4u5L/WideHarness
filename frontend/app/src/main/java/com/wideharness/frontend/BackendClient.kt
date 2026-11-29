@@ -1,0 +1,346 @@
+package com.wideharness.frontend
+
+import dev.wideharness.frontend.backend.TermuxTurnEvent
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.IOException
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.Modality
+import me.rerere.ai.ui.UIMessage
+
+private const val MAX_FRAME = 16 * 1024 * 1024
+
+internal data class BackendModelConfig(
+    val connectionId: String,
+    val protocol: String,
+    val apiKey: String,
+    val baseUrl: String,
+    val modelId: String,
+    val reasoningLevel: ReasoningLevel? = null,
+    val inputModalities: List<Modality> = listOf(Modality.TEXT),
+)
+
+internal class BackendClient(private val startWorker: (Boolean) -> Process, private val scope: CoroutineScope) {
+    private val connectLock = Mutex()
+    private val lifecycleLock = Any()
+    private var worker: PipeWorker? = null
+    private var closed = false
+
+    suspend fun prepare(reinstallDependencies: Boolean = false) {
+        connect(reinstallDependencies)
+    }
+
+    suspend fun streamTurn(
+        config: BackendModelConfig,
+        conversation: Conversation,
+        turnId: String,
+        message: UIMessage,
+        onSubmitted: () -> Unit,
+        onEvent: (TermuxTurnEvent) -> Unit,
+    ) {
+        val connection = connect()
+        val events = connection.subscribe(turnId)
+        try {
+            connection.request(turnId, buildJsonObject {
+                put("id", turnId)
+                put("operation", "submit_turn")
+                put("thread_id", conversation.id)
+                put("turn_id", turnId)
+                put("connection_id", config.connectionId)
+                put("protocol", config.protocol)
+                if (config.apiKey.isNotEmpty()) put("api_key", config.apiKey)
+                if (config.baseUrl.isNotEmpty()) put("base_url", config.baseUrl)
+                put("model_id", config.modelId)
+                config.reasoningLevel?.let { put("reasoning_level", it.effort) }
+                put("input_modalities", JsonArray(config.inputModalities.map { JsonPrimitive(it.name.lowercase()) }))
+                put("title", conversation.title)
+                conversation.reasoningLevel?.let { put("chat_reasoning_level", it.name) }
+                conversation.workspaceId?.let { put("workspace_id", it) }
+                put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
+                put("text", message.toText().trim())
+            })
+            onSubmitted()
+            for (event in events) {
+                onEvent(event)
+                when (event) {
+                    is TermuxTurnEvent.Completed, is TermuxTurnEvent.Cancelled, is TermuxTurnEvent.Failed -> return
+                    else -> Unit
+                }
+            }
+        } finally {
+            connection.unsubscribe(turnId)
+        }
+    }
+
+    suspend fun listConversations(): List<JsonObject> = buildListFrom("list_conversations")
+
+    suspend fun listWorkspaces(): List<Workspace> = buildListFrom("list_workspaces").map { row ->
+        Workspace(requireNotNull(row.string("id")), requireNotNull(row.string("name")))
+    }
+
+    suspend fun saveWorkspace(workspace: Workspace) {
+        conversationRequest("save_workspace", null, fields = {
+            put("workspace_id", workspace.id)
+            put("name", workspace.name)
+        })
+    }
+
+    suspend fun deleteWorkspace(id: String) {
+        conversationRequest("delete_workspace", null, fields = { put("workspace_id", id) })
+    }
+
+    suspend fun moveConversation(threadId: String, workspaceId: String?) {
+        conversationRequest("move_conversation", threadId, fields = {
+            workspaceId?.let { put("workspace_id", it) }
+        })
+    }
+
+    suspend fun readConversation(threadId: String): List<JsonObject> = buildListFrom("read_conversation", threadId)
+
+    suspend fun findMessages(query: String?): List<JsonObject> {
+        val rows = mutableListOf<JsonObject>()
+        conversationRequest("find_messages", null, fields = { query?.let { put("query", it) } }, onRow = { rows.add(it) })
+        return rows
+    }
+
+    suspend fun saveMessage(conversation: Conversation, message: UIMessage) {
+        conversationRequest("save_message", conversation.id, fields = {
+            put("title", conversation.title)
+            conversation.workspaceId?.let { put("workspace_id", it) }
+            put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
+            put("text", message.toText().trim())
+        })
+    }
+
+    suspend fun updateConversation(conversation: Conversation) {
+        conversationRequest("update_conversation", conversation.id, fields = {
+            put("title", conversation.title)
+            put("pinned", conversation.pinned)
+            conversation.reasoningLevel?.let { put("reasoning_level", it.name) }
+        })
+    }
+
+    suspend fun setFavorite(threadId: String, messageId: String, favorite: Boolean) {
+        conversationRequest("set_favorite", threadId, fields = {
+            put("message_id", messageId)
+            put("favorite", favorite)
+        })
+    }
+
+    suspend fun deleteMessage(threadId: String, messageId: String) {
+        conversationRequest("delete_message", threadId, fields = { put("message_id", messageId) })
+    }
+
+    suspend fun deleteConversation(threadId: String) = conversationRequest("delete_conversation", threadId)
+
+    suspend fun forkConversation(threadId: String, forkId: String, messageId: String) {
+        conversationRequest("fork_conversation", threadId, fields = {
+            put("fork_id", forkId)
+            put("message_id", messageId)
+        })
+    }
+
+    private suspend fun buildListFrom(operation: String, threadId: String? = null): List<JsonObject> {
+        val rows = mutableListOf<JsonObject>()
+        conversationRequest(operation, threadId, onRow = { rows.add(it) })
+        return rows
+    }
+
+    private suspend fun conversationRequest(
+        operation: String,
+        threadId: String?,
+        fields: JsonObjectBuilder.() -> Unit = {},
+        onRow: (JsonObject) -> Unit = {},
+    ) {
+        val requestId = Uuid.random().toString()
+        connect().request(requestId, buildJsonObject {
+            put("id", requestId)
+            put("operation", operation)
+            threadId?.let { put("thread_id", it) }
+            fields()
+        }, onRow)
+    }
+
+    suspend fun cancelTurn(threadId: String, turnId: String) {
+        val connection = synchronized(lifecycleLock) { worker } ?: return
+        if (!connection.hasTurn(turnId)) return
+        val requestId = Uuid.random().toString()
+        connection.request(requestId, buildJsonObject {
+            put("id", requestId)
+            put("operation", "cancel_turn")
+            put("thread_id", threadId)
+            put("turn_id", turnId)
+        })
+    }
+
+    suspend fun queueTurnInput(threadId: String, turnId: String, message: UIMessage): Boolean {
+        var queued = false
+        conversationRequest("queue_turn_input", threadId, fields = {
+            put("turn_id", turnId)
+            put("text", message.toText().trim())
+            put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
+        }, onRow = { queued = it.string("queued") == "true" })
+        return queued
+    }
+
+    fun close() {
+        val connection = synchronized(lifecycleLock) {
+            closed = true
+            worker.also { worker = null }
+        }
+        connection?.close(IOException("Termux 后端连接已关闭"))
+    }
+
+    private suspend fun connect(reinstallDependencies: Boolean = false): PipeWorker = connectLock.withLock {
+        val existing = synchronized(lifecycleLock) {
+            check(!closed)
+            worker?.takeUnless { it.isClosed }
+        }
+        if (reinstallDependencies) existing?.close(IOException("正在重新安装后端依赖"))
+        val connection = existing?.takeUnless { reinstallDependencies } ?: withContext(Dispatchers.IO) {
+            val connection = PipeWorker(startWorker(reinstallDependencies))
+            synchronized(lifecycleLock) {
+                if (closed) {
+                    connection.close(IOException("Termux 后端连接已关闭"))
+                    error("Termux 后端连接已关闭")
+                }
+                worker = connection
+            }
+            scope.launch(Dispatchers.IO) { connection.readEvents() }
+            connection
+        }
+        if (withTimeoutOrNull(15_000) { connection.awaitReady(); true } == null) {
+            val error = IOException("Termux 后端启动超时")
+            connection.close(error)
+            throw error
+        }
+        connection
+    }
+
+}
+
+private class PipeWorker(private val process: Process) {
+    private val input = DataInputStream(process.inputStream)
+    private val output = DataOutputStream(process.outputStream)
+    private val lock = Any()
+    private val writeLock = Any()
+    private val ready = CompletableDeferred<Unit>()
+    private val replies = mutableMapOf<String, Channel<JsonObject>>()
+    private val turns = mutableMapOf<String, Channel<TermuxTurnEvent>>()
+    private var failure: Throwable? = null
+    val isClosed: Boolean get() = synchronized(lock) { failure != null }
+
+    suspend fun awaitReady() = ready.await()
+
+    fun subscribe(turnId: String): Channel<TermuxTurnEvent> = synchronized(lock) {
+        failure?.let { throw it }
+        Channel<TermuxTurnEvent>(Channel.UNLIMITED).also { turns[turnId] = it }
+    }
+
+    fun hasTurn(turnId: String): Boolean = synchronized(lock) { turnId in turns }
+
+    fun unsubscribe(turnId: String) {
+        synchronized(lock) { turns.remove(turnId) }?.cancel()
+    }
+
+    suspend fun request(requestId: String, command: JsonObject, onRow: (JsonObject) -> Unit = {}) {
+        val payload = command.toString().toByteArray(Charsets.UTF_8)
+        require(payload.size <= MAX_FRAME) { "消息超过 Termux 后端的大小限制" }
+        val reply = Channel<JsonObject>(Channel.UNLIMITED)
+        synchronized(lock) {
+            failure?.let { throw it }
+            replies[requestId] = reply
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                synchronized(writeLock) {
+                    output.writeInt(payload.size)
+                    output.write(payload)
+                    output.flush()
+                }
+            }
+            for (batch in reply) {
+                (batch["rows"] as JsonArray).forEach { onRow(it.jsonObject) }
+            }
+        } catch (error: IOException) {
+            close(error)
+            throw error
+        } finally {
+            synchronized(lock) { replies.remove(requestId) }
+            reply.cancel()
+        }
+    }
+
+    fun readEvents() {
+        try {
+            while (true) {
+                val size = input.readInt()
+                if (size !in 1..MAX_FRAME) throw IOException("Termux 后端返回了无效消息")
+                val bytes = ByteArray(size)
+                input.readFully(bytes)
+                val payload = bytes.toString(Charsets.UTF_8)
+                val message = Json.parseToJsonElement(payload).jsonObject
+                message.string("fatal")?.let { error(it) }
+                if (message.string("ready") == "true") {
+                    ready.complete(Unit)
+                    continue
+                }
+                val requestId = message.string("reply_to")
+                if (requestId != null) {
+                    val reply = synchronized(lock) { replies[requestId] } ?: continue
+                    val detail = message.string("error")
+                    when {
+                        detail != null -> reply.close(IllegalStateException(detail))
+                        "rows" in message -> reply.trySend(message)
+                        else -> reply.close()
+                    }
+                } else {
+                    val event = TermuxTurnEvent.decode(payload)
+                    synchronized(lock) { turns[event.turnId] }?.trySend(event)
+                }
+            }
+        } catch (error: EOFException) {
+            close(IOException("Termux 后端进程已退出", error))
+        } catch (error: Exception) {
+            close(error)
+        }
+    }
+
+    fun close(error: Throwable) {
+        val (pending, subscribers) = synchronized(lock) {
+            if (failure != null) return
+            failure = error
+            (replies.values.toList() to turns.values.toList()).also {
+                replies.clear()
+                turns.clear()
+            }
+        }
+        ready.completeExceptionally(error)
+        pending.forEach { it.close(error) }
+        subscribers.forEach { it.close(error) }
+        process.destroyForcibly()
+    }
+}
+
+internal fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)?.contentOrNull
+

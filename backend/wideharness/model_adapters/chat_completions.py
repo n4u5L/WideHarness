@@ -1,0 +1,266 @@
+"""OpenAI Chat Completions with indexed streaming tool-call assembly."""
+
+import re
+from collections.abc import AsyncGenerator, AsyncIterator
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from ..model_client import (
+    AssistantMessage, AssistantTextDelta, Completed, ModelContinuation, SamplingEvent, SamplingRequest,
+)
+from ..model_info import ReasoningLevel
+from ..tool_router import ToolCall
+from ._common import (
+    AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
+    history_groups, json_text, result_data, result_image, supports_openai_strict_tools, usage_counts, user_text, wire_name,
+)
+from ._sse import JsonObject, ModelAPIError, api_error
+from ._tool_capabilities import ToolCapability
+
+
+_THINKING_TYPE_HOSTS = frozenset({
+    "ark.cn-beijing.volces.com", "open.bigmodel.cn", "api.xiaomimimo.com",
+    "token-plan-cn.xiaomimimo.com", "api.moonshot.cn", "api.deepseek.com",
+})
+_REASONING_REPLAY_HOSTS = frozenset({"api.moonshot.cn", "api.deepseek.com"})
+_SILICONFLOW_THINKING_MODELS = frozenset({
+    "Pro/moonshotai/Kimi-K2.5", "Pro/zai-org/GLM-5", "Pro/zai-org/GLM-5.1",
+    "Pro/zai-org/GLM-4.7", "deepseek-ai/DeepSeek-V3.2", "Pro/deepseek-ai/DeepSeek-V3.2",
+    "Qwen/Qwen3.5-397B-A17B", "Qwen/Qwen3.5-122B-A10B", "Qwen/Qwen3.5-27B",
+    "Qwen/Qwen3.5-35B-A3B", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-4B",
+    "zai-org/GLM-4.6", "Qwen/Qwen3-8B", "Qwen/Qwen3-14B", "Qwen/Qwen3-32B",
+    "Qwen/Qwen3-30B-A3B", "tencent/Hunyuan-A13B-Instruct", "zai-org/GLM-4.5V",
+    "deepseek-ai/DeepSeek-V3.1-Terminus", "Pro/deepseek-ai/DeepSeek-V3.1-Terminus",
+    "deepseek-ai/DeepSeek-V4-Flash", "Pro/deepseek-ai/DeepSeek-V4-Flash",
+    "deepseek-ai/DeepSeek-V4-Pro", "Pro/deepseek-ai/DeepSeek-V4-Pro",
+})
+
+
+def _reasoning_options(host: str | None, model: str, level: ReasoningLevel | None) -> JsonObject:
+    """RikkaHub's request options for native and compatible Chat Completions hosts."""
+    if level is None:
+        return {}
+    enabled = level is not ReasoningLevel.OFF
+    automatic = level is ReasoningLevel.AUTO
+    if host == "openrouter.ai":
+        return {"reasoning": {"enabled": True} if automatic else {"effort": level.value}}
+    if host in _THINKING_TYPE_HOSTS:
+        thinking: JsonObject = {"type": "enabled" if enabled else "disabled"}
+        options: JsonObject = {"thinking": thinking}
+        if host == "api.deepseek.com" and enabled and not automatic:
+            options["reasoning_effort"] = "high" if level is ReasoningLevel.MEDIUM else level.value
+        if host == "api.moonshot.cn" and enabled and re.search(r"\bkimi[-_.]k[-_.]?2[-_.]6\b", model.lower()):
+            thinking["keep"] = "all"
+        return options
+    if host == "chat.intern-ai.org.cn":
+        return {"thinking_mode": enabled}
+    if host == "aiping.cn" or (host == "api.siliconflow.cn" and model in _SILICONFLOW_THINKING_MODELS):
+        return {"enable_thinking": enabled}
+    if automatic or host in {"api.mistral.ai", "api.siliconflow.cn"}:
+        return {}
+    if host == "integrate.api.nvidia.com":
+        if "deepseek-v4" in model.lower():
+            effort = {
+                ReasoningLevel.XHIGH: "max",
+                ReasoningLevel.MAX: "max",
+                ReasoningLevel.OFF: "none",
+            }.get(level, "high")
+        else:
+            effort = level.value if enabled else "low"
+        return {"reasoning_effort": effort}
+    return {"reasoning_effort": level.value}
+
+
+@dataclass(slots=True)
+class _Call:
+    call_id: str | None = None
+    name: list[str] = field(default_factory=list)
+    arguments: list[str] = field(default_factory=list)
+
+    def add(self, delta: JsonObject) -> None:
+        if delta.get("type") not in (None, "function"):
+            raise ModelAPIError("unsupported Chat Completions tool call type")
+        call_id = delta.get("id")
+        if call_id is not None:
+            if not isinstance(call_id, str) or self.call_id not in (None, call_id):
+                raise ModelAPIError("inconsistent Chat Completions tool call ID")
+            self.call_id = call_id
+        function = as_object(delta.get("function", {}), "Chat Completions function delta")
+        for key, fragments in (("name", self.name), ("arguments", self.arguments)):
+            fragment = function.get(key)
+            if fragment is not None:
+                if not isinstance(fragment, str):
+                    raise ModelAPIError(f"invalid Chat Completions function {key} delta")
+                fragments.append(fragment)
+
+    def message_call(self) -> JsonObject:
+        return {
+            "type": "function", "id": self.call_id,
+            "function": {"name": "".join(self.name), "arguments": "".join(self.arguments)},
+        }
+
+
+class ChatCompletionsAdapter(ModelAdapter):
+    protocol = "chat_completions"
+    default_base_url = "https://api.openai.com/v1"
+    api_key_header = "Authorization"
+    api_key_prefix = "Bearer "
+
+    def request_path(self, request: SamplingRequest) -> str:
+        return "/chat/completions"
+
+    def request_body(self, request: SamplingRequest, tools: WireTools) -> JsonObject:
+        host = urlsplit(self.base_url).hostname
+        messages: list[JsonObject] = []
+        if self.instructions:
+            messages.append({"role": "system", "content": self.instructions})
+        for group in history_groups(request.history):
+            if not isinstance(group, AssistantResponse):
+                messages.append({"role": "user", "content": user_text(group)})
+                continue
+            texts: list[str] = []
+            refusals: list[str] = []
+            reasoning: list[str] = []
+            calls: list[JsonObject] = []
+            for item in group.items:
+                native = self.native(item, request)
+                if isinstance(item, ToolCall):
+                    calls.append(native if native is not None else {
+                        "type": "function", "id": item.call_id,
+                        "function": {"name": wire_name(item.tool_name), "arguments": call_arguments(item)},
+                    })
+                elif native is not None:
+                    if isinstance(content := native.get("content"), str):
+                        texts.append(content)
+                    if isinstance(refusal := native.get("refusal"), str):
+                        refusals.append(refusal)
+                    if host in _REASONING_REPLAY_HOSTS and isinstance(thought := native.get("reasoning_content"), str):
+                        reasoning.append(thought)
+                elif isinstance(item, AssistantMessage):
+                    texts.append(item.text)
+            if texts or refusals or calls or reasoning:
+                assistant: JsonObject = {"role": "assistant"}
+                if texts:
+                    assistant["content"] = "".join(texts)
+                if refusals:
+                    assistant["refusal"] = "".join(refusals)
+                if calls:
+                    assistant["tool_calls"] = calls
+                if reasoning:
+                    assistant["reasoning_content"] = "".join(reasoning)
+                messages.append(assistant)
+            images: list[JsonObject] = []
+            for call, output in group.paired_results():
+                messages.append({
+                    "role": "tool", "tool_call_id": call.call_id,
+                    "content": json_text(result_data(output)),
+                })
+                if (image := result_image(output, request)) is not None:
+                    detail = "original" if (
+                        image.detail == "original" and request.model_info.supports_image_detail_original
+                        and tools.use(ToolCapability.ORIGINAL_DETAIL)
+                    ) else "high"
+                    images.extend([
+                        {"type": "text", "text": f"Image from tool result {call.call_id}: {image.path}"},
+                        {"type": "image_url", "image_url": {"url": image.data_url, "detail": detail}},
+                    ])
+            if images:
+                # Tool role accepts text only. Keep all call/result pairs adjacent before adding images.
+                messages.append({"role": "user", "content": images})
+        body: JsonObject = {
+            "model": request.model_selection.model_id, "messages": messages,
+            "stream": True, "stream_options": {"include_usage": True},
+        }
+        body.update(_reasoning_options(host, request.model_selection.model_id, request.turn.reasoning_level))
+        if tools.declarations:
+            # Chat streaming exposes function deltas. Use strict structured inputs when supported.
+            strict = supports_openai_strict_tools(request.model_selection.model_id)
+            body["tools"] = [
+                {"type": "function", "function": tools.openai_function(declaration, strict=strict)}
+                for declaration in tools.declarations
+            ]
+            if request.model_info.supports_parallel_tool_calls is False:
+                body["parallel_tool_calls"] = False
+        if self.max_output_tokens is not None:
+            body["max_completion_tokens"] = self.max_output_tokens
+        return body
+
+    async def decode(
+        self, request: SamplingRequest, tools: WireTools, events: AsyncIterator[JsonObject | None],
+    ) -> AsyncGenerator[SamplingEvent, None]:
+        message_id = uuid4().hex
+        text: list[str] = []
+        refusal: list[str] = []
+        reasoning: list[str] = []
+        replay_reasoning = urlsplit(self.base_url).hostname in _REASONING_REPLAY_HOSTS
+        calls: dict[int, _Call] = {}
+        finish_reason = None
+        usage = None
+        async for event in events:
+            if event is None:
+                break
+            if event.get("error") is not None or event.get("type") == "error":
+                raise api_error(event)
+            if (counts := usage_counts(event.get("usage"), "prompt_tokens", "completion_tokens")) is not None:
+                usage = counts
+            for choice in array(event.get("choices", []), "Chat Completions choices"):
+                choice = as_object(choice, "Chat Completions choice")
+                if choice.get("index", 0) != 0:
+                    continue
+                if finish_reason is not None:
+                    raise ModelAPIError("Chat Completions delivered a choice after it finished")
+                delta = as_object(choice.get("delta", {}), "Chat Completions choice delta")
+                for key, fragments in (("content", text), ("refusal", refusal)):
+                    fragment = delta.get(key)
+                    if fragment is not None:
+                        if not isinstance(fragment, str):
+                            raise ModelAPIError(f"invalid Chat Completions {key} delta")
+                        fragments.append(fragment)
+                        if fragment:
+                            yield AssistantTextDelta(message_id, fragment)
+                if replay_reasoning and isinstance(thought := delta.get("reasoning_content"), str) and thought:
+                    reasoning.append(thought)
+                if delta.get("function_call") is not None:
+                    raise ModelAPIError("Chat Completions returned a legacy function_call instead of tool_calls")
+                for raw in array(delta.get("tool_calls") or [], "Chat Completions tool deltas"):
+                    raw = as_object(raw, "Chat Completions tool delta")
+                    index = raw.get("index")
+                    if type(index) is not int or index < 0:
+                        raise ModelAPIError("invalid Chat Completions tool index")
+                    calls.setdefault(index, _Call()).add(raw)
+                finish_reason = choice.get("finish_reason")
+                if finish_reason is None:
+                    continue
+                if text or refusal or reasoning:
+                    native: JsonObject = {}
+                    if text:
+                        native["content"] = "".join(text)
+                    if refusal:
+                        native["refusal"] = "".join(refusal)
+                    if reasoning:
+                        native["reasoning_content"] = "".join(reasoning)
+                    visible = native.get("content", "") + native.get("refusal", "")
+                    if visible:
+                        yield self.text(request, native, visible, message_id=message_id)
+                    elif reasoning:
+                        yield self.opaque(request, native)
+                if finish_reason not in ("stop", "tool_calls"):
+                    raise ModelAPIError(f"Chat Completions stopped with {finish_reason}")
+                if finish_reason == "tool_calls":
+                    if not calls:
+                        raise ModelAPIError("Chat Completions ended with no tool calls")
+                    ready = []
+                    for _, pending in sorted(calls.items()):
+                        raw = pending.message_call()
+                        function = raw["function"]
+                        ready.append(self.call(
+                            request, tools, raw, name=function["name"], call_id=raw["id"],
+                            arguments=function["arguments"],
+                        ))
+                    for result in ready:
+                        yield result
+                elif calls:
+                    raise ModelAPIError("Chat Completions stopped with unfinished tool calls")
+        if finish_reason is not None:
+            yield Completed(end_turn=finish_reason != "tool_calls", usage=usage)

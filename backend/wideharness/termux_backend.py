@@ -1,0 +1,562 @@
+"""Own model connections, conversations and local executors in one Termux process."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+import traceback
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from dataclasses import asdict, dataclass, field
+from functools import partial
+from pathlib import Path, PurePosixPath
+from threading import current_thread
+from typing import Any
+from uuid import uuid4
+
+import httpx
+
+from .environment_selection import TurnEnvironmentRequest, TurnEnvironmentSelection
+from .file_tools import ImageToolResult
+from .local_exec import TermuxExecEnvironment
+from .model_adapters import ModelAPIError, ModelProtocol, create_model_client
+from .model_adapters._common import ModelAdapter, call_arguments, result_data
+from .model_client import (
+    AssistantMessage, AssistantTextDelta, AssistantTextUpdate, ConversationItem, ModelClientSession, ModelResponseEnd,
+    RetryableSamplingError, ToolOutput, UserMessage,
+)
+from .model_info import InputModality, ModelInfo, ReasoningLevel
+from .regular import RegularTask
+from .session import ModelSelection, Session
+from .thread_manager import ThreadManager
+from .thread_store import ThreadStore
+from .tool_policy import ToolPolicy
+from .tool_router import ToolCall
+from .turn import SamplingProtocolError, ToolDispatchError
+from .turn_context import TurnContext
+
+_LOG = logging.getLogger(__name__)
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _diagnostic_trace(error: BaseException) -> str:
+    """Keep frame locations and cause types without exception text, source or locals."""
+    chain: list[str] = []
+    seen_ids: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen_ids:
+        seen_ids.add(id(current))
+        frames = [
+            f"  {Path(frame.f_code.co_filename).name}:{line} in {frame.f_code.co_name}"
+            for frame, line in traceback.walk_tb(current.__traceback__)
+        ]
+        chain.append("\n".join((type(current).__qualname__, *frames)))
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
+    return "\nCaused by: ".join(chain)
+
+
+class _EventReader:
+    """Read the backend's events on the owner loop."""
+
+    def __init__(self, require_owner: Callable[[], None]) -> None:
+        self._require_owner = require_owner
+        self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._finished = False
+
+    async def get(self) -> dict[str, Any]:
+        self._require_owner()
+        return self._read(await self._queue.get())
+
+    def get_nowait(self) -> dict[str, Any]:
+        self._require_owner()
+        return self._read(self._queue.get_nowait())
+
+    def qsize(self) -> int:
+        self._require_owner()
+        return self._queue.qsize() - int(self._finished)
+
+    def empty(self) -> bool:
+        return self.qsize() == 0
+
+    def _read(self, item: dict[str, Any] | None) -> dict[str, Any]:
+        if item is None:
+            self._queue.put_nowait(None)
+            raise EOFError("Termux backend event stream is closed")
+        return item
+
+    def _publish(self, item: dict[str, Any]) -> None:
+        self._queue.put_nowait(item)
+
+    def _finish(self) -> None:
+        self._finished = True
+        self._queue.put_nowait(None)
+
+
+@dataclass(slots=True, kw_only=True)
+class _RunningTurn:
+    turn_id: str
+    admitted: asyncio.Future[bool]
+    cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task[None] = field(init=False)
+
+
+class TermuxBackend:
+    """Keep runtime state on one loop. Other loops use request().
+
+    If constructed before a loop starts, the backend binds at its first
+    operation on a running loop in the constructing thread.
+    """
+
+    def __init__(
+        self, *, prefix: str | None = None, environ: Mapping[str, str] | None = None,
+        database_path: Path | None = None,
+    ) -> None:
+        if os.name != "posix":
+            raise OSError("the Termux backend requires a POSIX host")
+        environment = os.environ if environ is None else environ
+        prefix = environment.get("PREFIX") if prefix is None else prefix
+        if not prefix or not PurePosixPath(prefix).is_absolute():
+            raise ValueError("set PREFIX to the absolute Termux installation directory")
+        root = PurePosixPath(prefix)
+        shell_path = environment.get("SHELL")
+        user_shell = PurePosixPath(shell_path) if shell_path else None
+        self._executor = TermuxExecEnvironment(
+            prefix=root,
+            search_path=(root / "bin", root / "bin" / "applets", PurePosixPath("/system/bin")),
+            user_shell=user_shell if user_shell is not None and user_shell.is_absolute() else None,
+            platform_environment=environment,
+        )
+        self._owner_thread = current_thread()
+        self._owner_loop = _running_loop()
+        self._events = _EventReader(self._require_owner)
+        self._clients: dict[str, ModelAdapter] = {}
+        if database_path is None:
+            database_path = Path(environment.get("WIDEHARNESS_DATABASE") or
+                                 Path(prefix) / "var" / "lib" / "wideharness" / "conversations.sqlite3")
+        self._store = ThreadStore(database_path)
+        self._threads = ThreadManager(self._store)
+        self._running: dict[str, _RunningTurn] = {}
+        self._closing: asyncio.Task[None] | None = None
+        self._operations: dict[str, Callable[..., Awaitable[dict[str, Any] | None] | None]] = {
+            "configure_connection": self.configure_connection,
+            "start_thread": self.start_thread,
+            "select_model": self.select_model,
+            "start_turn": self.start_turn,
+            "steer_turn": self.steer_turn,
+            "cancel_turn": self.cancel_turn,
+            "next_event": self._events.get,
+            "close": self.close,
+        }
+
+    @property
+    def events(self) -> _EventReader:
+        return self._events
+
+    async def request(self, operation: str, /, **params: Any) -> dict[str, Any] | None:
+        """Execute a backend operation on its owner loop and wait for its reply.
+
+        Use next_event to consume one event. It raises EOFError once shutdown
+        has finished and the final events have been read.
+        """
+        caller = asyncio.get_running_loop()
+        owner = self._owner_loop
+        if owner is None:
+            self._require_owner()
+            owner = caller
+        if owner is caller:
+            return await self._dispatch(operation, params)
+        if not owner.is_running():
+            raise RuntimeError("the Termux backend owner loop is not running")
+        command = self._dispatch(operation, params)
+        try:
+            reply = asyncio.run_coroutine_threadsafe(command, owner)
+        except RuntimeError:
+            command.close()
+            raise
+        return await asyncio.wrap_future(reply)
+
+    async def _dispatch(self, operation: str, params: dict[str, Any]) -> dict[str, Any] | None:
+        handler = self._operations.get(operation)
+        if handler is None:
+            raise ValueError("unknown backend operation")
+        result = handler(**params)
+        if result is not None:
+            return await result
+        return None
+
+    def configure_connection(
+        self, *, connection_id: str, protocol: ModelProtocol | str, api_key: str | None = None,
+        base_url: str | None = None, instructions: str | None = None,
+        max_output_tokens: int | None = None, http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        """Register one connection. The caller owns any supplied HTTP client."""
+        self._require_open()
+        client = create_model_client(
+            protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
+            instructions=instructions, max_output_tokens=max_output_tokens, http_client=http_client,
+        )
+        previous = self._clients.get(connection_id)
+        if not isinstance(previous, ModelAdapter) or not previous.same_configuration(client):
+            self._clients[connection_id] = client
+
+    def start_thread(
+        self, *, thread_id: str, connection_id: str, model_id: str,
+        cwd: str | None = None, shell_tools: bool = True, reuse: bool = False,
+    ) -> None:
+        self._require_open()
+        selection = self._selection(connection_id, model_id)
+        if reuse:
+            try:
+                session = self._threads.get_thread(thread_id)
+            except KeyError:
+                pass
+            else:
+                session.select_model(selection)
+                return
+        stored = self._store.thread(thread_id)
+        if stored is not None:
+            self._store.recover_thread(thread_id)
+            if cwd is None:
+                cwd = stored["cwd"]
+            if stored["shell_tools"] is not None:
+                shell_tools = bool(stored["shell_tools"])
+        path = Path.cwd() if cwd is None else Path(cwd).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("cwd must be an existing absolute directory")
+        if not isinstance(shell_tools, bool):
+            raise ValueError("shell_tools must be a boolean")
+        workdir = PurePosixPath(path.resolve().as_posix())
+        session = self._threads.start_thread(
+            thread_id=thread_id, working_directory=workdir, selected_model=selection,
+            tool_policy=ToolPolicy(allowed_tools=None if shell_tools else frozenset()),
+            on_conversation_item=partial(self._publish_item, thread_id),
+            on_assistant_text=partial(self._publish_assistant_text, thread_id),
+        )
+        session.select_environments((TurnEnvironmentRequest(
+            selection=TurnEnvironmentSelection(
+                environment_id="termux", cwd=workdir, workspace_roots=(workdir,),
+            ),
+            environment=self._executor,
+        ),))
+
+    def select_model(self, *, thread_id: str, connection_id: str, model_id: str) -> None:
+        self._require_open()
+        self._thread(thread_id).select_model(self._selection(connection_id, model_id))
+
+    def start_turn(
+        self, *, thread_id: str, turn_id: str, text: str, reasoning_level: str | None = None,
+        display: dict[str, Any] | None = None, title: str = "", chat_reasoning_level: str | None = None,
+        workspace_id: str | None = None,
+        input_modalities: list[str] | None = None,
+    ) -> None:
+        self._require_open()
+        session = self._thread(thread_id)
+        if thread_id in self._running:
+            raise ValueError("thread already has an active turn")
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        selection = session.selected_model
+        assert selection is not None
+        if input_modalities is not None and not isinstance(input_modalities, list):
+            raise TypeError("input_modalities must be a list")
+        client = self._clients[selection.connection_id]
+        model = ModelInfo(
+            model_id=selection.model_id,
+            supports_apply_patch=True,
+            supports_image_detail_original=client.supports_original_image_detail(selection.model_id),
+            input_modalities=None if input_modalities is None else frozenset(map(InputModality, input_modalities)),
+        )
+        turn = TurnContext.capture(
+            session=session, sub_id=turn_id, model_catalog={selection: model},
+            reasoning_level=ReasoningLevel(reasoning_level) if reasoning_level is not None else None,
+        )
+        loop = asyncio.get_running_loop()
+        message_id = display["id"] if display is not None else uuid4().hex
+        if not isinstance(message_id, str) or not message_id or message_id == turn_id:
+            raise ValueError("invalid user message ID")
+        if display is not None and display["role"] != "user":
+            raise ValueError("the submitted message must have the user role")
+        user_input = UserMessage(text, message_id=message_id)
+        self._store.begin_turn(
+            thread_id, turn_id, user_input=user_input, display=display, title=title,
+            reasoning_level=chat_reasoning_level, workspace_id=workspace_id, context={
+                "session_id": turn.session_id, "cwd": str(turn.working_directory),
+                "model_selection": asdict(selection), "protocol": getattr(client, "protocol", None),
+                "reasoning_level": reasoning_level, "shell_tools": session.tool_policy.allowed_tools is None,
+                "input_modalities": input_modalities,
+                "supports_image_detail_original": model.supports_image_detail_original,
+            },
+        )
+        running = _RunningTurn(turn_id=turn_id, admitted=loop.create_future())
+        self._running[thread_id] = running
+        running.task = loop.create_task(self._run(
+            session, turn, client, user_input, running,
+        ))
+
+    async def steer_turn(self, *, thread_id: str, turn_id: str, text: str) -> None:
+        if not await self.queue_turn_input(thread_id=thread_id, turn_id=turn_id, text=text):
+            raise ValueError("turn is no longer accepting input")
+
+    async def queue_turn_input(
+        self, *, thread_id: str, turn_id: str, text: str, display: dict[str, Any] | None = None,
+    ) -> bool:
+        self._require_open()
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        if display is not None and not isinstance(display, dict):
+            raise TypeError("message must be an object")
+        message_id = display.get("id") if display is not None else uuid4().hex
+        if not isinstance(message_id, str) or not message_id or message_id == turn_id:
+            raise ValueError("invalid user message ID")
+        if display is not None and display.get("role") != "user":
+            raise ValueError("the appended message must have the user role")
+        running = self._running.get(thread_id)
+        if running is None or running.turn_id != turn_id:
+            return False
+        admitted = await asyncio.shield(running.admitted)
+        if not admitted or running.cancel.is_set() or running.task.done():
+            return False
+        return self._thread(thread_id).steer_turn(turn_id, UserMessage(text, message_id, display))
+
+    def cancel_turn(self, *, thread_id: str, turn_id: str) -> None:
+        self._active(thread_id, turn_id).cancel.set()
+
+    def list_conversations(self) -> Iterator[dict[str, Any]]:
+        self._require_open()
+        return self._store.threads()
+
+    def list_workspaces(self) -> Iterator[dict[str, Any]]:
+        self._require_open()
+        return self._store.workspaces()
+
+    def save_workspace(self, workspace_id: str, name: str) -> None:
+        self._require_open()
+        self._store.save_workspace(workspace_id, name)
+
+    def delete_workspace(self, workspace_id: str) -> None:
+        self._require_open()
+        self._store.delete_workspace(workspace_id)
+
+    def move_conversation(self, thread_id: str, workspace_id: str | None) -> None:
+        self._require_open()
+        self._store.move_thread(thread_id, workspace_id)
+
+    def find_messages(self, query: str | None) -> Iterator[dict[str, Any]]:
+        self._require_open()
+        return self._store.find_messages(query)
+
+    def read_conversation(self, thread_id: str) -> Iterator[dict[str, Any]]:
+        self._require_open()
+        if thread_id not in self._running:
+            self._store.recover_thread(thread_id)
+        for message in self._store.messages(thread_id):
+            yield {"message": {key: message[key] for key in ("id", "role", "display", "favorite", "created_at")}}
+            if message["display"] is not None:
+                continue
+            for item in self._store.display_items(message["seq"]):
+                if isinstance(item, UserMessage):
+                    yield {"user_text": item.text}
+                elif (event := _item_event(thread_id, message["id"], item)) is not None:
+                    yield {"event": event}
+
+    def save_message(
+        self, thread_id: str, display: dict[str, Any], text: str, title: str = "", workspace_id: str | None = None,
+    ) -> None:
+        self._require_inactive(thread_id)
+        self._store.save_message(thread_id, display, text, title=title, workspace_id=workspace_id)
+        self._invalidate_history(thread_id)
+
+    def update_conversation(self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None) -> None:
+        self._require_open()
+        self._store.update_thread(thread_id, title, pinned, reasoning_level)
+
+    def set_favorite(self, thread_id: str, message_id: str, favorite: bool) -> None:
+        self._require_open()
+        self._store.set_favorite(thread_id, message_id, favorite)
+
+    def delete_message(self, thread_id: str, message_id: str) -> None:
+        self._require_inactive(thread_id)
+        self._store.delete_message(thread_id, message_id)
+        self._invalidate_history(thread_id)
+
+    def fork_conversation(self, thread_id: str, fork_id: str, message_id: str) -> None:
+        self._require_open()
+        self._store.fork(thread_id, fork_id, message_id)
+
+    async def delete_conversation(self, thread_id: str) -> None:
+        self._require_open()
+        running = self._running.get(thread_id)
+        if running is not None:
+            running.cancel.set()
+            await running.task
+        session = self._threads.remove_thread(thread_id)
+        if session is not None:
+            await session.unified_exec_manager.terminate_all_processes()
+        self._store.delete_thread(thread_id)
+
+    def _require_inactive(self, thread_id: str) -> None:
+        self._require_open()
+        if thread_id in self._running:
+            raise ValueError("请等待当前回复结束后再修改消息")
+
+    def _invalidate_history(self, thread_id: str) -> None:
+        try:
+            thread = self._threads.get_thread(thread_id)
+        except KeyError:
+            return
+        thread.invalidate_history()
+
+    async def close(self) -> None:
+        self._require_owner()
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close())
+        await asyncio.shield(self._closing)
+
+    def _require_owner(self) -> None:
+        caller = _running_loop()
+        if self._owner_loop is None:
+            if current_thread() is not self._owner_thread:
+                raise RuntimeError("start the Termux backend on its owner loop first")
+            self._owner_loop = caller
+        elif caller is not self._owner_loop:
+            raise RuntimeError("call TermuxBackend.request() from outside its owner loop")
+
+    def _require_open(self) -> None:
+        self._require_owner()
+        if self._closing is not None:
+            raise ValueError("Termux backend is closing")
+
+    def _thread(self, thread_id: str) -> Session:
+        try:
+            return self._threads.get_thread(thread_id)
+        except KeyError:
+            raise ValueError("unknown thread ID") from None
+
+    def _selection(self, connection_id: str, model_id: str) -> ModelSelection:
+        if connection_id not in self._clients:
+            raise ValueError("unknown connection ID")
+        return ModelSelection(connection_id=connection_id, model_id=model_id)
+
+    def _active(self, thread_id: str, turn_id: str) -> _RunningTurn:
+        self._require_open()
+        running = self._running.get(thread_id)
+        if running is None or running.turn_id != turn_id:
+            raise ValueError("turn is not active on this thread")
+        return running
+
+    async def _close(self) -> None:
+        running = tuple(self._running.values())
+        for turn in running:
+            turn.cancel.set()
+        try:
+            await asyncio.gather(*(turn.task for turn in running), return_exceptions=True)
+            results = await asyncio.gather(
+                *(session.unified_exec_manager.terminate_all_processes() for session in self._threads),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+        finally:
+            self._clients.clear()
+            self._store.close()
+            self._events._finish()
+
+    async def _run(
+        self, session: Session, turn: TurnContext, client: ModelClientSession,
+        user_input: UserMessage, running: _RunningTurn,
+    ) -> None:
+        try:
+            answer = await RegularTask().run(
+                session, turn, user_input, client, cancellation_token=running.cancel,
+            )
+        except asyncio.CancelledError:
+            outcome = {"event": "turn_cancelled"}
+        except ModelAPIError as error:
+            outcome = {"event": "turn_failed", "error": "model_api", "status": error.status, "code": error.code}
+        except RetryableSamplingError:
+            outcome = {"event": "turn_failed", "error": "model_transport"}
+        except Exception as error:
+            match error:
+                case SamplingProtocolError():
+                    code = "model_protocol"
+                case ToolDispatchError():
+                    code = "tool_dispatch"
+                case sqlite3.Error():
+                    code = "conversation_storage"
+                case _:
+                    code = "internal"
+            outcome = {"event": "turn_failed", "error": code}
+            _LOG.error(
+                "Termux turn failed: error=%s thread_id=%r turn_id=%r\n%s",
+                code, turn.thread_id, turn.sub_id, _diagnostic_trace(error),
+                extra={"thread_id": turn.thread_id, "turn_id": turn.sub_id, "error_code": code},
+            )
+        else:
+            outcome = {"event": "turn_completed", "text": answer or ""}
+        finally:
+            if not running.admitted.done():
+                running.admitted.set_result(False)
+            del self._running[turn.thread_id]
+        try:
+            self._store.finish_turn(turn.thread_id, turn.sub_id, outcome)
+        except sqlite3.Error:
+            _LOG.error("Failed to settle turn %r in SQLite", turn.sub_id)
+            outcome = {"event": "turn_failed", "error": "conversation_storage"}
+        self._events._publish({"thread_id": turn.thread_id, "turn_id": turn.sub_id, **outcome})
+
+    def _publish(self, event: str, thread_id: str, turn_id: str, **fields: Any) -> None:
+        self._events._publish({
+            "event": event, "thread_id": thread_id, "turn_id": turn_id, **fields,
+        })
+
+    def _publish_assistant_text(self, thread_id: str, update: AssistantTextUpdate, assistant_id: str) -> None:
+        turn_id = self._running[thread_id].turn_id
+        if isinstance(update, AssistantTextDelta):
+            self._publish("assistant_text_delta", thread_id, turn_id,
+                          message_id=update.message_id, text=update.text, assistant_id=assistant_id)
+        else:
+            self._publish("assistant_text_reset", thread_id, turn_id,
+                          message_id=update.message_id, assistant_id=assistant_id)
+
+    def _publish_item(self, thread_id: str, item: ConversationItem, assistant_id: str) -> None:
+        running = self._running[thread_id]
+        if isinstance(item, UserMessage):
+            if not running.admitted.done():
+                running.admitted.set_result(True)
+                self._publish("turn_started", thread_id, running.turn_id)
+            else:
+                self._publish("user_message_appended", thread_id, running.turn_id,
+                              message_id=item.message_id, text=item.text, display=item.display)
+        elif (event := _item_event(thread_id, running.turn_id, item)) is not None:
+            event["assistant_id"] = assistant_id
+            self._events._publish(event)
+
+
+def _item_event(thread_id: str, turn_id: str, item: ConversationItem) -> dict[str, Any] | None:
+    fields = {"thread_id": thread_id, "turn_id": turn_id}
+    if isinstance(item, AssistantMessage):
+        return {**fields, "event": "assistant_message", "text": item.text,
+                "phase": item.phase.value, "message_id": item.message_id}
+    if isinstance(item, (ToolCall, ToolOutput)):
+        fields.update(call_id=item.call_id, delivery_id=item.delivery_id,
+                      name=item.tool_name.name, namespace=item.tool_name.namespace)
+        if isinstance(item, ToolOutput):
+            event = {**fields, "event": "tool_output", "result": result_data(item)}
+            if isinstance(item.result, ImageToolResult):
+                event["image_url"] = item.result.data_url
+            return event
+        return {**fields, "event": "tool_call", "arguments": call_arguments(item)}
+    if isinstance(item, ModelResponseEnd):
+        return {**fields, "event": "response_end", "status": item.status.value,
+                "usage": asdict(item.usage) if item.usage is not None else None}
+    return None

@@ -1,0 +1,695 @@
+package com.wideharness.frontend
+
+import android.content.SharedPreferences
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dev.wideharness.frontend.backend.TermuxTurnEvent
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.datetime.LocalDateTime
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.provider.ModelProvider
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.datastore.DisplaySetting
+import me.rerere.rikkahub.data.model.QuickMessage
+import me.rerere.rikkahub.ui.components.ai.AssistantPickerItem
+import me.rerere.rikkahub.ui.settings.DefaultModels
+import me.rerere.rikkahub.ui.settings.PromptPreferences
+import me.rerere.rikkahub.ui.settings.ThemePickerState
+import me.rerere.rikkahub.ui.theme.ColorMode
+
+internal data class Conversation(
+    val id: String = Uuid.random().toString(),
+    val title: String = "",
+    val messages: List<UIMessage> = emptyList(),
+    val pinned: Boolean = false,
+    val reasoningLevel: ReasoningLevel? = null,
+    val favoriteMessageIds: Set<String> = emptySet(),
+    val preview: String? = null,
+    val workspaceId: String? = null,
+)
+
+internal data class Workspace(val id: String, val name: String)
+
+internal class FrontendState(
+    private val scope: CoroutineScope,
+    private val backendClient: BackendClient,
+    private val settingsStore: FrontendSettingsStore,
+    private val themePreferences: SharedPreferences,
+) {
+    private class BackendTurn(val id: String, val config: BackendModelConfig) {
+        val submitted = CompletableDeferred<Boolean>()
+        val finished = CompletableDeferred<Unit>()
+        val pending = mutableStateListOf<String>()
+        var assistant = AssistantDraft(id)
+            private set
+
+        fun assistant(id: String?): AssistantDraft {
+            if (id != null && assistant.id != id) assistant = AssistantDraft(id)
+            return assistant
+        }
+    }
+
+    private class AssistantDraft(val id: String) {
+        private data class TextDraft(val index: Int, val start: Int)
+
+        private val parts = mutableListOf<UIMessagePart?>()
+        private val drafts = mutableMapOf<String, TextDraft>()
+        private var lastTextId: String? = null
+
+        fun visibleParts(): List<UIMessagePart> = parts.filterNotNull()
+
+        fun appendTextDelta(messageId: String, text: String) {
+            if (text.isEmpty()) return
+            val draft = drafts.getOrPut(messageId) {
+                val index = textIndex(messageId)
+                TextDraft(index, textAt(index).length)
+            }
+            setText(draft.index, messageId, textAt(draft.index) + text)
+        }
+
+        fun finishText(messageId: String?, text: String) {
+            val draft = messageId?.let(drafts::remove)
+            if (text.isEmpty() && draft == null) return
+            val index = draft?.index ?: textIndex(messageId)
+            val previous = textAt(index)
+            setText(index, messageId, previous.take(draft?.start ?: previous.length) + text)
+        }
+
+        fun resetText(messageId: String) {
+            val draft = drafts.remove(messageId) ?: return
+            setText(draft.index, messageId, textAt(draft.index).take(draft.start))
+        }
+
+        fun clearDrafts() = drafts.keys.toList().forEach(::resetText)
+
+        private fun textIndex(messageId: String?): Int =
+            if (messageId != null && lastTextId == messageId && parts.lastOrNull() is UIMessagePart.Text) {
+                parts.lastIndex
+            } else {
+                parts.size
+            }
+
+        private fun textAt(index: Int): String = (parts.getOrNull(index) as? UIMessagePart.Text)?.text.orEmpty()
+
+        private fun setText(index: Int, messageId: String?, text: String) {
+            // Keep an empty slot so other streams' draft indexes stay valid after a reset.
+            val part = text.takeIf(String::isNotEmpty)?.let { UIMessagePart.Text(it) }
+            if (index == parts.size) parts.add(part) else parts[index] = part
+            if (index == parts.lastIndex) lastTextId = messageId
+        }
+
+        fun addTool(event: TermuxTurnEvent.ToolCall) {
+            val toolId = "$id/${event.displayId}"
+            if (parts.none { it is UIMessagePart.Tool && it.toolCallId == toolId }) {
+                parts.add(event.content().copy(toolCallId = toolId))
+            }
+        }
+
+        fun finishTool(event: TermuxTurnEvent.ToolOutput) {
+            val toolId = "$id/${event.displayId}"
+            val index = parts.indexOfFirst { it is UIMessagePart.Tool && it.toolCallId == toolId }
+            val tool = parts.getOrNull(index) as? UIMessagePart.Tool ?: return
+            parts[index] = tool.copy(output = event.content().output)
+        }
+    }
+
+    val conversations = mutableStateListOf<Conversation>()
+    val workspaces = mutableStateListOf<Workspace>()
+    private val loadedMessages = mutableStateMapOf<String, Boolean>()
+    private val conversationLock = Mutex()
+    private val pendingInputLock = Mutex()
+    private val activeTurns = mutableStateMapOf<String, BackendTurn>()
+    private val fileEdits = mutableStateMapOf<String, String>()
+    val backendErrors = mutableStateMapOf<String, String>()
+    var workspaceError by mutableStateOf<String?>(null)
+        private set
+    var currentId by mutableStateOf(Uuid.random().toString())
+        private set
+    private var draftWorkspaceId by mutableStateOf<String?>(null)
+    private var settings by mutableStateOf(settingsStore.settingsFlow.value ?: FrontendSettings())
+    val display get() = settings.display
+    var colorMode by mutableStateOf(readColorMode())
+        private set
+    val theme get() = settings.theme
+    val providers get() = settings.providers
+    val models get() = settings.models
+    val prompts get() = settings.prompts
+    val autoCompress get() = settings.autoCompress
+    val compressThreshold get() = settings.compressThreshold
+    val playbackSpeed get() = settings.playbackSpeed
+    var amoled by mutableStateOf(themePreferences.getBoolean(AMOLED_KEY, false))
+        private set
+    val assistants get() = settings.assistants
+    var backendConnected by mutableStateOf(false)
+        private set
+
+    init {
+        scope.launch {
+            settingsStore.settingsFlow.filterNotNull().collect { settings = it }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                when (key) {
+                    COLOR_MODE_KEY -> colorMode = readColorMode()
+                    AMOLED_KEY -> amoled = themePreferences.getBoolean(AMOLED_KEY, false)
+                    else -> Unit
+                }
+            }
+            themePreferences.registerOnSharedPreferenceChangeListener(listener)
+            try {
+                awaitCancellation()
+            } finally {
+                themePreferences.unregisterOnSharedPreferenceChangeListener(listener)
+            }
+        }
+    }
+
+    val current: Conversation
+        get() = conversations.firstOrNull { it.id == currentId }
+            ?: Conversation(id = currentId, workspaceId = draftWorkspaceId)
+
+    fun selectConversation(id: String, workspaceId: String? = null) {
+        currentId = id
+        draftWorkspaceId = workspaceId
+    }
+    val assistant: AssistantPickerItem
+        get() = settings.assistants.firstOrNull { it.id == settings.assistantId } ?: settings.assistants.first()
+    val modelProviders: List<ModelProvider>
+        get() = providers.map { ModelProvider(it.id.toString(), it.name, it.models, it.enabled) }
+    val quickMessages: List<QuickMessage>
+        get() = collection(Destination.QuickMessages).map { id ->
+            QuickMessage(Uuid.parse(id), fieldValue("item/$id/name").orEmpty(), fieldValue("item/$id/content").orEmpty())
+        }
+
+    private fun updateSettings(transform: (FrontendSettings) -> FrontendSettings) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            settingsStore.update { latest -> transform(latest).also { settings = it } }
+        }
+    }
+
+    fun saveDisplay(value: DisplaySetting) {
+        updateSettings { it.copy(display = value) }
+    }
+
+    fun saveColorMode(value: ColorMode) {
+        themePreferences.edit().putString(COLOR_MODE_KEY, value.name).apply()
+    }
+
+    fun saveTheme(value: ThemePickerState) {
+        updateSettings { it.copy(theme = value) }
+    }
+
+    fun saveAmoled(value: Boolean) {
+        themePreferences.edit().putBoolean(AMOLED_KEY, value).apply()
+    }
+
+    fun saveProviders(values: List<ProviderSetting>) {
+        updateSettings { it.copy(providers = values) }
+    }
+
+    fun updateModels(transform: (DefaultModels) -> DefaultModels) {
+        updateSettings { it.copy(models = transform(it.models)) }
+    }
+
+    fun updatePrompts(transform: (PromptPreferences) -> PromptPreferences) {
+        updateSettings { it.copy(prompts = transform(it.prompts)) }
+    }
+
+    fun saveAutoCompress(value: Boolean) {
+        updateSettings { it.copy(autoCompress = value) }
+    }
+
+    fun saveCompressThreshold(value: Float) {
+        updateSettings { it.copy(compressThreshold = value) }
+    }
+
+    fun savePlaybackSpeed(value: Float) {
+        updateSettings { it.copy(playbackSpeed = value) }
+    }
+
+    fun selectAssistant(value: AssistantPickerItem) {
+        updateSettings { it.copy(assistantId = value.id) }
+    }
+
+    fun saveAssistant(value: AssistantPickerItem) {
+        updateSettings { latest ->
+            val assistants = latest.assistants.toMutableList()
+            val index = assistants.indexOfFirst { it.id == value.id }
+            if (index >= 0) assistants[index] = value else assistants.add(value)
+            latest.copy(assistants = assistants)
+        }
+    }
+
+    fun fieldValue(key: String): String? = fileEdits[key] ?: settings.fields[key]
+
+    fun setField(key: String, value: String) {
+        if (key.startsWith("memory/") || key.endsWith("/memory/files")) {
+            fileEdits[key] = value
+        } else {
+            updateSettings { it.copy(fields = it.fields + (key to value)) }
+        }
+    }
+
+    fun updateChatReasoningLevel(conversationId: String, level: ReasoningLevel) {
+        val conversation = conversations.firstOrNull { it.id == conversationId }
+        if (conversation?.reasoningLevel != null) {
+            updateConversation(conversationId) { it.copy(reasoningLevel = level) }
+        } else {
+            saveAssistant(assistant.copy(reasoningLevel = level))
+        }
+    }
+
+    fun backendModelConfig(reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO): BackendModelConfig? {
+        val modelKey = models.chatModelId ?: return null
+        val provider = providers.firstOrNull { it.enabled && it.id.toString() == modelKey.connectionId } ?: return null
+        if (modelKey.modelId.isBlank()) return null
+        val model = provider.models.firstOrNull { it.id == modelKey } ?: return null
+        val apiKeyProvider = provider as? ProviderSetting.ApiKey ?: return null
+        val protocol = when (provider) {
+            is ProviderSetting.OpenAI -> if (provider.useResponseApi) "responses" else "chat_completions"
+            is ProviderSetting.Google -> if (!provider.vertexAI && !provider.useInteractionsApi) "gemini" else return null
+            is ProviderSetting.Claude -> "anthropic_messages"
+            else -> return null
+        }
+        return BackendModelConfig(
+            connectionId = modelKey.connectionId,
+            protocol = protocol,
+            apiKey = apiKeyProvider.apiKey.trim(),
+            baseUrl = apiKeyProvider.baseUrl.trim(),
+            modelId = modelKey.modelId,
+            reasoningLevel = reasoningLevel.takeIf { ModelAbility.REASONING in model.abilities },
+            inputModalities = model.inputModalities,
+        )
+    }
+
+    fun isBackendTurnActive(conversationId: String): Boolean = activeTurns.containsKey(conversationId)
+
+    fun queuedInputCount(conversationId: String): Int = activeTurns[conversationId]?.pending?.size ?: 0
+
+    fun startBackendTurn(conversation: Conversation, message: UIMessage, config: BackendModelConfig) {
+        val conversationId = conversation.id
+        if (isBackendTurnActive(conversationId) || !hasLoadedMessages(conversationId)) return
+        val turn = BackendTurn(Uuid.random().toString(), config)
+        activeTurns[conversationId] = turn
+        backendErrors.remove(conversationId)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var awaitingAdmission = false
+            fun releaseAdmissionLock() {
+                if (awaitingAdmission) {
+                    awaitingAdmission = false
+                    conversationLock.unlock()
+                }
+            }
+            try {
+                conversationLock.lock()
+                awaitingAdmission = true
+                val currentConversation = conversations.firstOrNull { it.id == conversationId }
+                    ?: if (currentId == conversationId) current else conversation
+                val workspaceId = currentConversation.workspaceId?.takeIf { id -> workspaces.any { it.id == id } }
+                val submission = conversation.copy(workspaceId = workspaceId)
+                backendClient.streamTurn(
+                    config, submission, turn.id, message, onSubmitted = {
+                        val latest = conversations.firstOrNull { it.id == conversationId } ?: submission
+                        cacheConversation(latest.copy(
+                            title = latest.title.ifBlank { conversation.title },
+                            reasoningLevel = conversation.reasoningLevel,
+                            messages = latest.messages + message,
+                        ))
+                        loadedMessages[conversationId] = true
+                        turn.submitted.complete(true)
+                        releaseAdmissionLock()
+                    },
+                ) { event -> handleBackendEvent(conversationId, turn, event) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                turn.assistant.clearDrafts()
+                updateAssistantReply(conversationId, turn.assistant)
+                backendConnected = false
+                backendErrors[conversationId] = error.message ?: "无法连接后端"
+            } finally {
+                releaseAdmissionLock()
+                turn.submitted.complete(false)
+                if (activeTurns[conversationId] === turn) activeTurns.remove(conversationId)
+                turn.finished.complete(Unit)
+            }
+        }
+    }
+
+    fun appendBackendInput(conversationId: String, message: UIMessage) {
+        val initial = activeTurns[conversationId] ?: return
+        initial.pending.add(message.id)
+        scope.launch {
+            pendingInputLock.withLock {
+                var turn = initial
+                var accepted = false
+                try {
+                    while (true) {
+                        if (turn.submitted.await() && backendClient.queueTurnInput(conversationId, turn.id, message)) {
+                            accepted = true
+                            return@withLock
+                        }
+                        turn.finished.await()
+                        turn.pending.remove(message.id)
+                        val next = activeTurns[conversationId]
+                        if (next == null) {
+                            conversations.firstOrNull { it.id == conversationId }?.let { conversation ->
+                                startBackendTurn(conversation, message, initial.config)
+                            }
+                            return@withLock
+                        }
+                        turn = next
+                        turn.pending.add(message.id)
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    backendErrors[conversationId] = error.message ?: "追加消息失败"
+                } finally {
+                    if (!accepted) turn.pending.remove(message.id)
+                }
+            }
+        }
+    }
+
+    fun cancelBackendTurn(conversationId: String) {
+        val turn = activeTurns[conversationId] ?: return
+        scope.launch {
+            if (!turn.submitted.await() || activeTurns[conversationId] !== turn) return@launch
+            try {
+                backendClient.cancelTurn(conversationId, turn.id)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (activeTurns[conversationId] === turn) {
+                    backendErrors[conversationId] = error.message ?: "取消后端请求失败"
+                }
+            }
+        }
+    }
+
+    private fun handleBackendEvent(conversationId: String, turn: BackendTurn, event: TermuxTurnEvent) {
+        if (event.turnId != turn.id || event.threadId != conversationId) return
+        val draft = turn.assistant(event.assistantId)
+        when (event) {
+            is TermuxTurnEvent.Started -> backendConnected = true
+            is TermuxTurnEvent.UserMessageAppended -> {
+                turn.pending.remove(event.messageId)
+                val conversation = conversations.firstOrNull { it.id == conversationId } ?: return
+                val message = event.display ?: UIMessage.user(event.text).copy(id = event.messageId)
+                if (conversation.messages.none { it.id == message.id }) {
+                    cacheConversation(conversation.copy(messages = conversation.messages + message))
+                }
+                return
+            }
+            is TermuxTurnEvent.AssistantTextDelta -> draft.appendTextDelta(event.messageId, event.text)
+            is TermuxTurnEvent.AssistantTextReset -> draft.resetText(event.messageId)
+            is TermuxTurnEvent.AssistantMessage -> draft.finishText(event.messageId, event.text)
+            is TermuxTurnEvent.ToolCall -> draft.addTool(event)
+            is TermuxTurnEvent.ToolOutput -> draft.finishTool(event)
+            is TermuxTurnEvent.Completed -> return
+            is TermuxTurnEvent.Failed -> {
+                draft.clearDrafts()
+                backendErrors[conversationId] = event.error
+            }
+            is TermuxTurnEvent.Cancelled -> {
+                draft.clearDrafts()
+                backendErrors[conversationId] = "请求已取消"
+            }
+            is TermuxTurnEvent.ResponseEnd -> Unit
+        }
+        updateAssistantReply(conversationId, draft)
+    }
+
+    private fun updateAssistantReply(conversationId: String, turn: AssistantDraft) {
+        val conversation = conversations.firstOrNull { it.id == conversationId } ?: return
+        val index = conversation.messages.indexOfLast { it.id == turn.id }
+        val existing = conversation.messages.getOrNull(index)
+        val parts = turn.visibleParts()
+        if (parts == existing?.parts.orEmpty()) return
+        val messages = conversation.messages.toMutableList().apply {
+            if (existing == null) {
+                add(UIMessage.assistant("").copy(id = turn.id, parts = parts))
+            } else if (parts.isEmpty()) {
+                removeAt(index)
+            } else {
+                set(index, existing.copy(parts = parts))
+            }
+        }
+        cacheConversation(conversation.copy(messages = messages))
+    }
+
+    fun collection(destination: Destination): List<String> = settings.collections[destination.name].orEmpty()
+
+    fun saveCollection(destination: Destination, values: List<String>, vararg fields: Pair<String, String>) {
+        updateSettings {
+            it.copy(
+                collections = it.collections + (destination.name to values),
+                fields = it.fields + fields,
+            )
+        }
+    }
+
+    private fun cacheConversation(conversation: Conversation) {
+        val existing = conversations.indexOfFirst { it.id == conversation.id }
+        if (existing >= 0) conversations[existing] = conversation else conversations.add(0, conversation)
+    }
+
+    suspend fun loadConversationIndex() {
+        val savedWorkspaces = backendClient.listWorkspaces()
+        val stored = backendClient.listConversations().map { row ->
+            Conversation(
+                id = requireNotNull(row.string("id")),
+                title = row.string("title").orEmpty(),
+                pinned = row.string("pinned") == "1",
+                reasoningLevel = ReasoningLevel.entries.firstOrNull { it.name == row.string("reasoning_level") },
+                preview = row.string("preview"),
+                workspaceId = row.string("workspace_id"),
+            )
+        }
+        workspaces.clear()
+        workspaces.addAll(savedWorkspaces)
+        conversations.clear()
+        conversations.addAll(stored)
+        loadedMessages.clear()
+    }
+
+    fun hasLoadedMessages(id: String): Boolean =
+        loadedMessages[id] == true || conversations.none { it.id == id }
+
+    suspend fun findMessagePreviews(query: String?): Map<String, List<String>> =
+        backendClient.findMessages(query).groupBy(
+            keySelector = { requireNotNull(it.string("thread_id")) },
+            valueTransform = { it.string("preview").orEmpty() },
+        )
+
+    suspend fun loadMessages(id: String) {
+        try {
+            conversationLock.withLock { loadStoredMessages(id) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            backendErrors[id] = error.message ?: "无法读取对话"
+        }
+    }
+
+    fun retryMessages(id: String) {
+        backendErrors.remove(id)
+        scope.launch { loadMessages(id) }
+    }
+
+    private suspend fun loadStoredMessages(id: String) {
+        if (hasLoadedMessages(id)) return
+        val rows = backendClient.readConversation(id)
+        val messages = mutableListOf<UIMessage>()
+        val favorites = mutableSetOf<String>()
+        var header: JsonObject? = null
+        var turn: AssistantDraft? = null
+        var userText = ""
+
+        fun finishMessage() {
+            val row = header ?: return
+            val messageId = requireNotNull(row.string("id"))
+            val display = row["display"] as? JsonObject
+            val message = if (display != null) {
+                Json.decodeFromJsonElement(UIMessage.serializer(), display)
+            } else {
+                val generated = if (row.string("role") == "user") {
+                    UIMessage.user(userText)
+                } else {
+                    val parts = requireNotNull(turn).visibleParts()
+                    if (parts.isEmpty()) return
+                    UIMessage.assistant("").copy(parts = parts)
+                }
+                generated.copy(id = messageId, createdAt = LocalDateTime.parse(requireNotNull(row.string("created_at"))))
+            }
+            messages.add(message)
+            if (row.string("favorite") == "1") favorites.add(messageId)
+        }
+
+        for (row in rows) {
+            val next = row["message"] as? JsonObject
+            if (next != null) {
+                finishMessage()
+                header = next
+                turn = if (next.string("role") == "assistant" && next["display"] !is JsonObject) {
+                    AssistantDraft(requireNotNull(next.string("id")))
+                } else null
+                userText = ""
+            } else if (row["user_text"] is JsonPrimitive) {
+                userText = row.string("user_text").orEmpty()
+            } else if (row["event"] is JsonObject) {
+                val draft = requireNotNull(turn)
+                when (val event = TermuxTurnEvent.decode(row.getValue("event").toString())) {
+                    is TermuxTurnEvent.AssistantMessage -> draft.finishText(event.messageId, event.text)
+                    is TermuxTurnEvent.ToolCall -> draft.addTool(event)
+                    is TermuxTurnEvent.ToolOutput -> draft.finishTool(event)
+                    else -> Unit
+                }
+            }
+        }
+        finishMessage()
+        val conversation = conversations.firstOrNull { it.id == id } ?: return
+        cacheConversation(conversation.copy(messages = messages, favoriteMessageIds = favorites))
+        loadedMessages[id] = true
+    }
+
+    private fun changeConversation(id: String?, change: suspend () -> Unit) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                conversationLock.withLock { change() }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (id == null) workspaceError = error.message ?: "无法保存工作区"
+                else backendErrors[id] = error.message ?: "无法保存对话"
+            }
+        }
+    }
+
+    fun clearWorkspaceError() {
+        workspaceError = null
+    }
+
+    fun saveWorkspace(id: String?, name: String, onSaved: (String) -> Unit = {}) = changeConversation(null) {
+        val workspace = Workspace(id ?: Uuid.random().toString(), name.trim())
+        backendClient.saveWorkspace(workspace)
+        val index = workspaces.indexOfFirst { it.id == workspace.id }
+        if (index == -1) workspaces.add(workspace) else workspaces[index] = workspace
+        onSaved(workspace.id)
+    }
+
+    fun deleteWorkspace(id: String, onDeleted: () -> Unit) = changeConversation(null) {
+        backendClient.deleteWorkspace(id)
+        workspaces.removeAll { it.id == id }
+        for (index in conversations.indices) {
+            val conversation = conversations[index]
+            if (conversation.workspaceId == id) conversations[index] = conversation.copy(workspaceId = null)
+        }
+        if (draftWorkspaceId == id) draftWorkspaceId = null
+        onDeleted()
+    }
+
+    fun moveConversation(id: String, workspaceId: String?) = changeConversation(null) {
+        check(workspaceId == null || workspaces.any { it.id == workspaceId }) { "工作区不存在" }
+        val conversation = conversations.firstOrNull { it.id == id }
+        if (conversation == null) {
+            if (currentId == id) draftWorkspaceId = workspaceId
+            return@changeConversation
+        }
+        if (conversation.workspaceId == workspaceId) return@changeConversation
+        backendClient.moveConversation(id, workspaceId)
+        conversations.firstOrNull { it.id == id }?.let { latest ->
+            cacheConversation(latest.copy(workspaceId = workspaceId))
+        }
+    }
+
+    fun updateConversation(id: String, transform: (Conversation) -> Conversation) = changeConversation(id) {
+        val conversation = conversations.firstOrNull { it.id == id } ?: return@changeConversation
+        val updated = transform(conversation)
+        backendClient.updateConversation(updated)
+        conversations.firstOrNull { it.id == id }?.let { latest ->
+            cacheConversation(latest.copy(title = updated.title, pinned = updated.pinned, reasoningLevel = updated.reasoningLevel))
+        }
+    }
+
+    fun saveMessage(id: String, message: UIMessage, title: String = "") = changeConversation(id) {
+        check(!isBackendTurnActive(id)) { "请等待当前回复结束后再修改消息" }
+        val conversation = conversations.firstOrNull { it.id == id }
+            ?: Conversation(id = id, title = title, workspaceId = draftWorkspaceId.takeIf { currentId == id })
+        val old = conversation.messages.firstOrNull { it.id == message.id }
+        if (old == message) return@changeConversation
+        backendClient.saveMessage(conversation, message)
+        val messages = if (old == null) conversation.messages + message else conversation.messages.map {
+            if (it.id == message.id) message else it
+        }
+        cacheConversation(conversation.copy(messages = messages))
+        loadedMessages[id] = true
+    }
+
+    fun deleteMessage(id: String, messageId: String) = changeConversation(id) {
+        check(!isBackendTurnActive(id)) { "请等待当前回复结束后再修改消息" }
+        val conversation = conversations.firstOrNull { it.id == id } ?: return@changeConversation
+        backendClient.deleteMessage(id, messageId)
+        cacheConversation(conversation.copy(
+            messages = conversation.messages.filterNot { it.id == messageId },
+            favoriteMessageIds = conversation.favoriteMessageIds - messageId,
+        ))
+    }
+
+    fun deleteConversation(id: String) = changeConversation(id) {
+        val removedWorkspaceId = conversations.firstOrNull { it.id == id }?.workspaceId
+        backendClient.deleteConversation(id)
+        conversations.removeAll { it.id == id }
+        loadedMessages.remove(id)
+        backendErrors.remove(id)
+        if (currentId == id) selectConversation(Uuid.random().toString(), removedWorkspaceId)
+    }
+
+    fun forkConversation(id: String, messageId: String, onSaved: (String) -> Unit) = changeConversation(id) {
+        val source = conversations.firstOrNull { it.id == id } ?: return@changeConversation
+        val forkId = Uuid.random().toString()
+        backendClient.forkConversation(id, forkId, messageId)
+        cacheConversation(source.copy(id = forkId, messages = emptyList(), favoriteMessageIds = emptySet()))
+        onSaved(forkId)
+    }
+
+    fun toggleFavorite(id: String, messageId: String) = changeConversation(id) {
+        val conversation = conversations.firstOrNull { it.id == id } ?: return@changeConversation
+        val favorite = messageId !in conversation.favoriteMessageIds
+        backendClient.setFavorite(id, messageId, favorite)
+        conversations.firstOrNull { it.id == id }?.let { latest ->
+            val favorites = latest.favoriteMessageIds
+            cacheConversation(latest.copy(favoriteMessageIds = if (favorite) favorites + messageId else favorites - messageId))
+        }
+    }
+
+    private fun readColorMode(): ColorMode {
+        val name = themePreferences.getString(COLOR_MODE_KEY, null)
+        return ColorMode.entries.firstOrNull { it.name == name } ?: ColorMode.SYSTEM
+    }
+
+    private companion object {
+        const val COLOR_MODE_KEY = "colorMode"
+        const val AMOLED_KEY = "amoledDark"
+    }
+}
+
