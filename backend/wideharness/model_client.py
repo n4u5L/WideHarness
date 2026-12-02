@@ -11,8 +11,7 @@ from .environment_selection import TurnEnvironmentSnapshot
 from .model_info import ModelInfo
 from .session import ModelSelection
 from .tool_name import ToolName
-from .tool_registry import ToolSpecification
-from .tool_router import ToolCall
+from .tool_types import ToolCall, ToolSpecification
 from .turn_context import TurnContext
 
 
@@ -82,6 +81,12 @@ class ToolOutput:
     delivery_id: str | None = None
 
 
+def tool_output(call: ToolCall, result: object) -> ToolOutput:
+    return ToolOutput(
+        call_id=call.call_id, tool_name=call.tool_name, result=result, delivery_id=call.delivery_id,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ModelContinuation:
     """An opaque item or checkpoint emitted at its position in the model response.
@@ -135,6 +140,8 @@ class SamplingRequest:
     environments: TurnEnvironmentSnapshot
     history: tuple[ConversationItem, ...] = field(repr=False)
     tools: tuple[ToolSpecification, ...]
+    max_output_tokens: int | None = None
+    compaction: bool = False
 
 
 @dataclass(frozen=True, slots=True)

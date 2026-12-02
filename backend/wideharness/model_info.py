@@ -103,6 +103,7 @@ class ModelInfo:
     context_window_tokens: int | None = None
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
+    auto_compact_token_limit: int | None = None
 
     supports_tool_calls: bool | None = None
     supports_parallel_tool_calls: bool | None = None
@@ -146,7 +147,7 @@ class ModelInfo:
             if value is not None and not isinstance(value, str):
                 raise TypeError(f"{name} must be a string or None")
 
-        for name in ("context_window_tokens", "max_input_tokens", "max_output_tokens"):
+        for name in ("context_window_tokens", "max_input_tokens", "max_output_tokens", "auto_compact_token_limit"):
             value = getattr(self, name)
             if value is None:
                 continue

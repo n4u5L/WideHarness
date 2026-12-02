@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 _READ_SIZE = 64 * 1024
 _EXIT_POLL_SECONDS = 0.025
-_PTY_CHILD = Path(__file__).resolve().with_name("_pty_child.py")
+_EXEC_CHILD = Path(__file__).resolve().with_name("_exec_child.py")
 _PLATFORM_VARIABLES = frozenset({
     "ANDROID_ASSETS", "ANDROID_DATA", "ANDROID_ROOT", "ANDROID_STORAGE",
     "ANDROID_RUNTIME_ROOT", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT",
@@ -75,7 +75,7 @@ class TermuxExecEnvironment(TermuxShellEnvironment):
         env = self._child_environment(prepared)
         if prepared.tty:
             return await _spawn_pty(prepared, env)
-        return _spawn_pipe(prepared, env)
+        return await _spawn_pipe(prepared, env)
 
 
 class _Fd:
@@ -238,7 +238,43 @@ class _LocalProcess:
                 self._stderr.close()
 
 
-def _spawn_pipe(prepared: PreparedExecCommand, env: dict[str, str]) -> _LocalProcess:
+async def _start_owned_process(
+    prepared: PreparedExecCommand, env: dict[str, str], output: _Fd, *,
+    stdin: int, stdout: int, stderr: int, tty: bool, stderr_output: _Fd | None = None,
+) -> _LocalProcess:
+    if not sys.executable:
+        raise OSError(errno.ENOSYS, "process startup requires a Python executable")
+    status_reader, status_writer = os.pipe()
+    status = _Fd(status_reader)
+    handle = None
+    try:
+        try:
+            os.set_blocking(status_reader, False)
+            process = subprocess.Popen(
+                (sys.executable, "-I", "-S", str(_EXEC_CHILD), str(status_writer), str(os.getpid()),
+                 "tty" if tty else "pipe", *prepared.argv),
+                cwd=prepared.cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                pass_fds=(status_writer,), start_new_session=True,
+            )
+            handle = _LocalProcess(process, output, tty=tty, stderr=stderr_output)
+        finally:
+            os.close(status_writer)
+        reply = bytearray()
+        while chunk := await status.read(4096):
+            reply.extend(chunk)
+        if reply != b"\0":
+            message = reply.lstrip(b"\0").decode(errors="replace")
+            raise OSError(message or "process startup helper exited before executing the command")
+        return handle
+    except BaseException:
+        if handle is not None:
+            await handle.terminate()
+        raise
+    finally:
+        status.close()
+
+
+async def _spawn_pipe(prepared: PreparedExecCommand, env: dict[str, str]) -> _LocalProcess:
     reader, writer = os.pipe()
     output = _Fd(reader)
     stderr = None
@@ -249,17 +285,10 @@ def _spawn_pipe(prepared: PreparedExecCommand, env: dict[str, str]) -> _LocalPro
             stderr_reader, stderr_writer = os.pipe()
             stderr = _Fd(stderr_reader)
             os.set_blocking(stderr_reader, False)
-        process = subprocess.Popen(
-            prepared.argv,
-            cwd=prepared.cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=writer,
-            stderr=stderr_writer,
-            close_fds=True,
-            start_new_session=True,
+        return await _start_owned_process(
+            prepared, env, output, stdin=subprocess.DEVNULL, stdout=writer,
+            stderr=stderr_writer, tty=False, stderr_output=stderr,
         )
-        return _LocalProcess(process, output, tty=False, stderr=stderr)
     except BaseException:
         output.close()
         if stderr is not None:
@@ -313,49 +342,17 @@ def _open_pty() -> tuple[int, int]:
 async def _spawn_pty(prepared: PreparedExecCommand, env: dict[str, str]) -> _LocalProcess:
     import termios
 
-    if not sys.executable:
-        raise OSError(errno.ENOSYS, "the PTY startup helper requires a Python executable")
     master, slave = _open_pty()
     output = _Fd(master)
-    handle: _LocalProcess | None = None
     try:
         os.set_blocking(master, False)
         termios.tcsetwinsize(slave, (24, 80))
         attrs = termios.tcgetattr(slave)
         attrs[0] = (attrs[0] | getattr(termios, "IUTF8", 0)) & ~(termios.IXON | termios.IXOFF)
         termios.tcsetattr(slave, termios.TCSANOW, attrs)
-        status_reader, status_writer = os.pipe()
-        status = _Fd(status_reader)
-        try:
-            try:
-                os.set_blocking(status_reader, False)
-                process = subprocess.Popen(
-                    (sys.executable, "-I", "-S", str(_PTY_CHILD), str(status_writer), *prepared.argv),
-                    cwd=prepared.cwd,
-                    env=env,
-                    stdin=slave,
-                    stdout=slave,
-                    stderr=slave,
-                    pass_fds=(status_writer,),
-                    start_new_session=True,
-                )
-                handle = _LocalProcess(process, output, tty=True)
-            finally:
-                os.close(status_writer)
-            reply = bytearray()
-            while chunk := await status.read(4096):
-                reply.extend(chunk)
-            if reply != b"\0":
-                message = reply.lstrip(b"\0").decode(errors="replace")
-                raise OSError(message or "PTY startup helper exited before attaching the terminal")
-            return handle
-        finally:
-            status.close()
+        return await _start_owned_process(prepared, env, output, stdin=slave, stdout=slave, stderr=slave, tty=True)
     except BaseException:
-        if handle is not None:
-            await handle.terminate()
-        else:
-            output.close()
+        output.close()
         raise
     finally:
         os.close(slave)

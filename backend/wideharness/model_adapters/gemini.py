@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from ..model_client import AssistantMessage, Completed, SamplingEvent, SamplingRequest
 from ..model_info import ReasoningLevel
-from ..tool_router import ToolCall
+from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
     history_groups, json_text, result_data, result_image, usage_counts, user_text, wire_name,
@@ -112,8 +112,8 @@ class GeminiAdapter(ModelAdapter):
         if self.instructions:
             body["systemInstruction"] = {"parts": [{"text": self.instructions}]}
         generation: JsonObject = {}
-        if self.max_output_tokens is not None:
-            generation["maxOutputTokens"] = self.max_output_tokens
+        if (limit := self.output_limit(request)) is not None:
+            generation["maxOutputTokens"] = limit
         level = request.turn.reasoning_level
         if level is not None:
             model_id = request.model_selection.model_id.lower()

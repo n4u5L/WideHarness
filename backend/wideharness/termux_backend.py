@@ -17,23 +17,25 @@ from uuid import uuid4
 
 import httpx
 
+from .compaction import ContextBudgetError
 from .environment_selection import TurnEnvironmentRequest, TurnEnvironmentSelection
 from .file_tools import ImageToolResult
 from .local_exec import TermuxExecEnvironment
 from .model_adapters import ModelAPIError, ModelProtocol, create_model_client
 from .model_adapters._common import ModelAdapter, call_arguments, result_data
 from .model_client import (
-    AssistantMessage, AssistantTextDelta, AssistantTextUpdate, ConversationItem, ModelClientSession, ModelResponseEnd,
+    AssistantMessage, AssistantTextDelta, AssistantTextUpdate, ConversationItem, ModelResponseEnd,
     RetryableSamplingError, ToolOutput, UserMessage,
 )
 from .model_info import InputModality, ModelInfo, ReasoningLevel
-from .regular import RegularTask
 from .session import ModelSelection, Session
 from .thread_manager import ThreadManager
 from .thread_store import ThreadStore
 from .tool_policy import ToolPolicy
-from .tool_router import ToolCall
-from .turn import SamplingProtocolError, ToolDispatchError
+from .sampling import SamplingProtocolError
+from .tool_execution import ToolDispatchError
+from .tool_types import ToolCall
+from .turn import run_turn
 from .turn_context import TurnContext
 
 _LOG = logging.getLogger(__name__)
@@ -145,6 +147,7 @@ class TermuxBackend:
         self._store = ThreadStore(database_path)
         self._threads = ThreadManager(self._store)
         self._running: dict[str, _RunningTurn] = {}
+        self._deleting: dict[str, asyncio.Task[None]] = {}
         self._closing: asyncio.Task[None] | None = None
         self._operations: dict[str, Callable[..., Awaitable[dict[str, Any] | None] | None]] = {
             "configure_connection": self.configure_connection,
@@ -213,15 +216,18 @@ class TermuxBackend:
         cwd: str | None = None, shell_tools: bool = True, reuse: bool = False,
     ) -> None:
         self._require_open()
+        if thread_id in self._deleting:
+            raise ValueError("thread removal is in progress")
         selection = self._selection(connection_id, model_id)
-        if reuse:
-            try:
-                session = self._threads.get_thread(thread_id)
-            except KeyError:
-                pass
-            else:
-                session.select_model(selection)
-                return
+        try:
+            session = self._threads.get_thread(thread_id)
+        except KeyError:
+            pass
+        else:
+            if not reuse:
+                raise ValueError(f"thread {thread_id!r} is already registered")
+            session.select_model(selection)
+            return
         stored = self._store.thread(thread_id)
         if stored is not None:
             self._store.recover_thread(thread_id)
@@ -257,8 +263,12 @@ class TermuxBackend:
         display: dict[str, Any] | None = None, title: str = "", chat_reasoning_level: str | None = None,
         workspace_id: str | None = None,
         input_modalities: list[str] | None = None,
+        context_window_tokens: int | None = None, max_input_tokens: int | None = None,
+        max_output_tokens: int | None = None, auto_compact_token_limit: int | None = None,
     ) -> None:
         self._require_open()
+        if thread_id in self._deleting:
+            raise ValueError("thread removal is in progress")
         session = self._thread(thread_id)
         if thread_id in self._running:
             raise ValueError("thread already has an active turn")
@@ -274,6 +284,8 @@ class TermuxBackend:
             supports_apply_patch=True,
             supports_image_detail_original=client.supports_original_image_detail(selection.model_id),
             input_modalities=None if input_modalities is None else frozenset(map(InputModality, input_modalities)),
+            context_window_tokens=context_window_tokens, max_input_tokens=max_input_tokens,
+            max_output_tokens=max_output_tokens, auto_compact_token_limit=auto_compact_token_limit,
         )
         turn = TurnContext.capture(
             session=session, sub_id=turn_id, model_catalog={selection: model},
@@ -299,7 +311,7 @@ class TermuxBackend:
         running = _RunningTurn(turn_id=turn_id, admitted=loop.create_future())
         self._running[thread_id] = running
         running.task = loop.create_task(self._run(
-            session, turn, client, user_input, running,
+            session, turn, user_input, running,
         ))
 
     async def steer_turn(self, *, thread_id: str, turn_id: str, text: str) -> None:
@@ -394,14 +406,24 @@ class TermuxBackend:
 
     async def delete_conversation(self, thread_id: str) -> None:
         self._require_open()
-        running = self._running.get(thread_id)
-        if running is not None:
-            running.cancel.set()
-            await running.task
-        session = self._threads.remove_thread(thread_id)
-        if session is not None:
-            await session.unified_exec_manager.terminate_all_processes()
-        self._store.delete_thread(thread_id)
+        task = self._deleting.get(thread_id)
+        if task is None:
+            task = asyncio.create_task(self._delete_conversation(thread_id))
+            self._deleting[thread_id] = task
+        await asyncio.shield(task)
+
+    async def _delete_conversation(self, thread_id: str) -> None:
+        try:
+            running = self._running.get(thread_id)
+            if running is not None:
+                running.cancel.set()
+                await running.task
+            session = self._threads.remove_thread(thread_id)
+            if session is not None:
+                await session.unified_exec_manager.terminate_all_processes()
+            self._store.delete_thread(thread_id)
+        finally:
+            del self._deleting[thread_id]
 
     def _require_inactive(self, thread_id: str) -> None:
         self._require_open()
@@ -446,6 +468,12 @@ class TermuxBackend:
             raise ValueError("unknown connection ID")
         return ModelSelection(connection_id=connection_id, model_id=model_id)
 
+    def _client_for_step(self, connection_id: str) -> ModelAdapter:
+        client = self._clients.get(connection_id)
+        if client is None:
+            raise ModelAPIError(f"no model client configured for connection {connection_id!r}")
+        return client
+
     def _active(self, thread_id: str, turn_id: str) -> _RunningTurn:
         self._require_open()
         running = self._running.get(thread_id)
@@ -459,6 +487,7 @@ class TermuxBackend:
             turn.cancel.set()
         try:
             await asyncio.gather(*(turn.task for turn in running), return_exceptions=True)
+            await asyncio.gather(*tuple(self._deleting.values()), return_exceptions=True)
             results = await asyncio.gather(
                 *(session.unified_exec_manager.terminate_all_processes() for session in self._threads),
                 return_exceptions=True,
@@ -472,12 +501,12 @@ class TermuxBackend:
             self._events._finish()
 
     async def _run(
-        self, session: Session, turn: TurnContext, client: ModelClientSession,
+        self, session: Session, turn: TurnContext,
         user_input: UserMessage, running: _RunningTurn,
     ) -> None:
         try:
-            answer = await RegularTask().run(
-                session, turn, user_input, client, cancellation_token=running.cancel,
+            answer = await run_turn(
+                session, turn, user_input, self._client_for_step, cancellation_token=running.cancel,
             )
         except asyncio.CancelledError:
             outcome = {"event": "turn_cancelled"}
@@ -491,6 +520,8 @@ class TermuxBackend:
                     code = "model_protocol"
                 case ToolDispatchError():
                     code = "tool_dispatch"
+                case ContextBudgetError():
+                    code = "context_budget"
                 case sqlite3.Error():
                     code = "conversation_storage"
                 case _:

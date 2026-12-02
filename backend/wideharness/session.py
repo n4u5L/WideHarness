@@ -55,10 +55,11 @@ class AgentControl:
 class ActiveTurn:
     """Mutable settings and input for the next step of an admitted turn."""
 
-    def __init__(self, turn: TurnContext) -> None:
+    def __init__(self, turn: TurnContext, tool_policy: ToolPolicy) -> None:
         self.context = turn
         self.model_selection = turn.model_selection
         self.model_info = turn.model_info
+        self.tool_policy = tool_policy
         self.environments = ThreadEnvironments(initial_active=turn.initial_environments)
         self.input_ready = Event()
         self.assistant_id = turn.sub_id
@@ -135,9 +136,9 @@ class Session:
         self._working_directory = working_directory
         self._environments = ThreadEnvironments()
         self._tool_policy = tool_policy if tool_policy is not None else ToolPolicy()
-        self._unified_exec_manager = UnifiedExecProcessManager()
+        self._unified_exec_manager = UnifiedExecProcessManager(allocate_terminal_id=store.allocate_terminal_id)
         self._store = store
-        self._history_cache: list[ConversationItem] = []
+        self._history_cache: list[tuple[int, ConversationItem]] = []
         self._last_history_seq = 0
         self._turn_lock = Lock()
         self._active_turn: ActiveTurn | None = None
@@ -208,6 +209,12 @@ class Session:
         turn.model_selection = selection
         turn.model_info = model_info
 
+    def select_turn_tool_policy(self, sub_id: str, policy: ToolPolicy) -> None:
+        """Set the tool policy for subsequent sampling steps of this turn."""
+        if not isinstance(policy, ToolPolicy):
+            raise TypeError("expected a tool policy")
+        self._require_active_turn(sub_id).tool_policy = policy
+
     def steer_turn(self, sub_id: str, message: UserMessage) -> bool:
         """Queue user input for the active turn even during tool execution."""
         from .model_client import UserMessage
@@ -233,7 +240,7 @@ class Session:
     async def turn_scope(self, turn: TurnContext) -> AsyncIterator[ActiveTurn]:
         """Serialize turns that share this thread's transcript."""
         async with self._turn_lock:
-            active_turn = ActiveTurn(turn)
+            active_turn = ActiveTurn(turn, self.tool_policy)
             self._active_turn = active_turn
             try:
                 yield active_turn
@@ -244,10 +251,35 @@ class Session:
                     self._active_turn = None
 
     def clone_history(self) -> tuple[ConversationItem, ...]:
+        self._refresh_history()
+        return tuple(item for _, item in self._history_cache)
+
+    def history_position(self) -> int:
+        self._refresh_history()
+        return self._last_history_seq
+
+    def _refresh_history(self) -> None:
         for seq, item in self._store.history_since(self.thread_id, self._last_history_seq):
-            self._history_cache.append(item)
+            self._history_cache.append((seq, item))
             self._last_history_seq = seq
-        return tuple(self._history_cache)
+
+    def sampling_history(self) -> tuple[int, tuple[tuple[int, ConversationItem], ...]]:
+        from .model_client import UserMessage
+
+        self._refresh_history()
+        checkpoint = self._store.latest_compaction(self.thread_id)
+        if checkpoint is None:
+            return 0, tuple(self._history_cache)
+        through_seq, retained_user_seq, summary = checkpoint
+        retained = tuple(
+            (seq, item) for seq, item in self._history_cache if seq > through_seq or seq == retained_user_seq
+        )
+        return through_seq, ((0, UserMessage(summary)), *retained)
+
+    def install_compaction(self, through_seq: int, retained_user_seq: int | None, summary: str) -> None:
+        if self._active_turn is None:
+            raise RuntimeError("compaction requires an active turn")
+        self._store.save_compaction(self.thread_id, through_seq, retained_user_seq, summary)
 
     def invalidate_history(self) -> None:
         self._history_cache.clear()
@@ -268,7 +300,7 @@ class Session:
             turn.clear_pending_input()
             turn.assistant_id = uuid4().hex
 
-    def record_conversation_items(self, items: Iterable[ConversationItem]) -> None:
+    def record_conversation_items(self, items: Iterable[ConversationItem], *, publish: bool = True) -> None:
         items = tuple(items)
         if not items:
             return
@@ -276,7 +308,12 @@ class Session:
         if turn is None:
             raise RuntimeError("conversation items require an active turn")
         self._store.append(self.thread_id, turn.context.sub_id, items, assistant_id=turn.assistant_id)
+        if publish:
+            self.publish_conversation_items(items)
+
+    def publish_conversation_items(self, items: Iterable[ConversationItem]) -> None:
+        turn = self._active_turn
         observer = self._on_conversation_item
-        if observer is not None:
+        if observer is not None and turn is not None:
             for item in items:
                 observer(item, turn.assistant_id)

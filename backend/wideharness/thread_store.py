@@ -92,6 +92,16 @@ CREATE TABLE IF NOT EXISTS items (
 );
 CREATE INDEX IF NOT EXISTS thread_items ON items(thread_id, seq);
 CREATE INDEX IF NOT EXISTS message_items ON items(message_seq, seq);
+CREATE TABLE IF NOT EXISTS terminal_ids (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    last_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_compactions (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+    through_seq INTEGER NOT NULL REFERENCES items(seq) ON DELETE CASCADE,
+    retained_user_seq INTEGER REFERENCES items(seq) ON DELETE CASCADE,
+    summary TEXT NOT NULL
+);
 """
 
 
@@ -121,6 +131,17 @@ class ThreadStore:
 
     def close(self) -> None:
         self._db.close()
+
+    def allocate_terminal_id(self) -> int:
+        with self._db:
+            row = self._db.execute(
+                """INSERT INTO terminal_ids (singleton, last_id) VALUES (1, 100000)
+                   ON CONFLICT (singleton) DO UPDATE SET last_id = last_id + 1
+                   WHERE last_id < 2147483647 RETURNING last_id""",
+            ).fetchone()
+            if row is None:
+                raise OverflowError("terminal session ID space exhausted")
+            return row[0]
 
     def thread(self, thread_id: str) -> dict[str, Any] | None:
         row = self._db.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
@@ -328,6 +349,27 @@ class ThreadStore:
         ):
             yield seq, decode_item(kind, json.loads(data))
 
+    def latest_compaction(self, thread_id: str) -> tuple[int, int | None, str] | None:
+        row = self._db.execute(
+            "SELECT through_seq, retained_user_seq, summary FROM context_compactions WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+        return None if row is None else (row[0], row[1], row[2])
+
+    def save_compaction(
+        self, thread_id: str, through_seq: int, retained_user_seq: int | None, summary: str,
+    ) -> None:
+        with self._db:
+            saved = self._db.execute(
+                """INSERT INTO context_compactions (thread_id, through_seq, retained_user_seq, summary)
+                   VALUES (?, ?, ?, ?) ON CONFLICT (thread_id) DO UPDATE SET
+                   through_seq = excluded.through_seq, retained_user_seq = excluded.retained_user_seq,
+                   summary = excluded.summary WHERE context_compactions.through_seq < excluded.through_seq""",
+                (thread_id, through_seq, retained_user_seq, summary),
+            )
+            if saved.rowcount != 1:
+                raise ValueError("compaction must advance the conversation boundary")
+
     def messages(self, thread_id: str) -> Iterator[dict[str, Any]]:
         for row in self._db.execute(
             "SELECT seq, id, role, display, favorite, created_at FROM messages WHERE thread_id = ? ORDER BY seq",
@@ -364,6 +406,10 @@ class ThreadStore:
             if first is None:
                 self._insert_item(thread_id, message_seq, item)
             else:
+                self._db.execute(
+                    "DELETE FROM context_compactions WHERE thread_id = ? AND through_seq >= ?",
+                    (thread_id, first[0]),
+                )
                 kind, data = encode_item(item)
                 self._db.execute("UPDATE items SET kind = ?, data = ? WHERE seq = ?", (kind, _json(data), first[0]))
                 self._db.execute("DELETE FROM items WHERE message_seq = ? AND seq > ?", (message_seq, first[0]))
@@ -385,6 +431,7 @@ class ThreadStore:
 
     def delete_message(self, thread_id: str, message_id: str) -> None:
         with self._db:
+            self._db.execute("DELETE FROM context_compactions WHERE thread_id = ?", (thread_id,))
             self._db.execute("DELETE FROM messages WHERE thread_id = ? AND id = ?", (thread_id, message_id))
 
     def delete_thread(self, thread_id: str) -> None:

@@ -9,7 +9,7 @@ from ..model_client import (
     SamplingUsage,
 )
 from ..model_info import ReasoningLevel
-from ..tool_router import ToolCall
+from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, NativeItem, WireTools, as_object, historic_arguments, history_groups,
     json_text, result_data, result_image, usage_counts, user_text, wire_name,
@@ -74,6 +74,9 @@ class AnthropicMessagesAdapter(ModelAdapter):
     def request_path(self, request: SamplingRequest) -> str:
         return "/messages"
 
+    def output_limit(self, request: SamplingRequest) -> int:
+        return request.max_output_tokens or self.max_output_tokens or min(request.model_info.max_output_tokens or 4096, 4096)
+
     def request_body(self, request: SamplingRequest, tools: WireTools) -> JsonObject:
         messages: list[JsonObject] = []
         for group in history_groups(request.history):
@@ -123,7 +126,7 @@ class AnthropicMessagesAdapter(ModelAdapter):
             # Some models reject assistant prefill. An interrupted, text-only
             # response is kept as history and followed by a continuation prompt.
             messages.append({"role": "user", "content": "Continue from where you stopped."})
-        max_tokens = self.max_output_tokens or min(request.model_info.max_output_tokens or 4096, 4096)
+        max_tokens = self.output_limit(request)
         body: JsonObject = {
             "model": request.model_selection.model_id, "messages": messages,
             "stream": True, "max_tokens": max_tokens,

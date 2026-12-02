@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
@@ -100,10 +101,12 @@ class UnifiedExecProcessManager:
     """Own the processes of one conversation thread on its backend event loop."""
 
     def __init__(
-        self, max_write_stdin_yield_time_ms: int = DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
+        self, max_write_stdin_yield_time_ms: int = DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS,
+        *, allocate_terminal_id: Callable[[], int] | None = None,
     ) -> None:
         self._processes: dict[int, _ProcessEntry] = {}
         self._starting: dict[int, asyncio.Task[ExecCommandToolOutput]] = {}
+        self._allocate_terminal_id = allocate_terminal_id
         self._max_write_stdin_yield_time_ms = max(
             MIN_EMPTY_YIELD_TIME_MS, max_write_stdin_yield_time_ms
         )
@@ -125,7 +128,11 @@ class UnifiedExecProcessManager:
     async def _run_command(
         self, prepared: PreparedExecCommand, *, call_id: str
     ) -> ExecCommandToolOutput:
-        process_id = self._allocate_process_id()
+        process_id = (
+            self._allocate_terminal_id()
+            if prepared.completion_timeout_ms is None and self._allocate_terminal_id is not None
+            else self._allocate_process_id()
+        )
         task = asyncio.create_task(self._exec_command_inner(prepared, process_id, call_id))
         self._starting[process_id] = task
         try:

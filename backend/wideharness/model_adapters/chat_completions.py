@@ -10,7 +10,7 @@ from ..model_client import (
     AssistantMessage, AssistantTextDelta, Completed, ModelContinuation, SamplingEvent, SamplingRequest,
 )
 from ..model_info import ReasoningLevel
-from ..tool_router import ToolCall
+from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
     history_groups, json_text, result_data, result_image, supports_openai_strict_tools, usage_counts, user_text, wire_name,
@@ -182,8 +182,8 @@ class ChatCompletionsAdapter(ModelAdapter):
             ]
             if request.model_info.supports_parallel_tool_calls is False:
                 body["parallel_tool_calls"] = False
-        if self.max_output_tokens is not None:
-            body["max_completion_tokens"] = self.max_output_tokens
+        if (limit := self.output_limit(request)) is not None:
+            body["max_completion_tokens"] = limit
         return body
 
     async def decode(

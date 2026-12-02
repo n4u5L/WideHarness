@@ -11,8 +11,7 @@ from ..model_client import (
 )
 from ..model_info import ReasoningLevel
 from ..process_manager import ShellBatchOutput, ShellCommandResult
-from ..tool_context import CustomToolPayload, PatchOperationPayload, ShellBatchPayload
-from ..tool_router import ToolCall
+from ..tool_types import CustomToolPayload, PatchOperationPayload, ShellBatchPayload, ToolCall
 from ..unified_exec import EXEC_COMMAND
 from ._common import (
     AssistantResponse, ModelAdapter, NativeItem, WireTools, array, as_object, call_arguments,
@@ -213,8 +212,8 @@ class ResponsesAdapter(ModelAdapter):
                 body["parallel_tool_calls"] = False
         if self.instructions:
             body["instructions"] = self.instructions
-        if self.max_output_tokens is not None:
-            body["max_output_tokens"] = self.max_output_tokens
+        if (limit := self.output_limit(request)) is not None:
+            body["max_output_tokens"] = limit
         return body
 
     def _item(

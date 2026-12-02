@@ -24,16 +24,36 @@ from ..model_client import (
 from ..process_manager import ExecCommandToolOutput, ShellBatchOutput
 from ..model_info import InputModality
 from ..session import ModelSelection
-from ..tool_context import CustomToolPayload, FunctionToolPayload, PatchOperationPayload, ShellBatchPayload, ToolSearchPayload
 from ..tool_name import ToolName
-from ..tool_registry import ToolSpecification
-from ..tool_router import ToolCall
+from ..tool_types import (
+    CustomToolPayload, FunctionToolPayload, PatchOperationPayload, ShellBatchPayload, ToolCall,
+    ToolSearchPayload, ToolSpecification,
+)
 from ._sse import JsonObject, ModelAPIError, load_json, stream_sse
 from ._tool_capabilities import ToolCapability, rejected_capability
 
 
 def json_text(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def estimated_input_tokens(value: object) -> int:
+    def size(part: object) -> int:
+        if isinstance(part, str):
+            if part.startswith("data:image/"):
+                return 4096 * 4
+            return len(json.dumps(part, ensure_ascii=False).encode("utf-8", errors="replace"))
+        if isinstance(part, dict):
+            if part.get("type") == "base64" and str(part.get("media_type", "")).startswith("image/"):
+                return 4096 * 4
+            if str(part.get("mimeType", "")).startswith("image/") and "data" in part:
+                return 4096 * 4
+            return 2 + sum(size(key) + size(element) + 2 for key, element in part.items())
+        if isinstance(part, (list, tuple)):
+            return 2 + sum(size(element) + 1 for element in part)
+        return len(json_text(part))
+
+    return (size(value) + 3) // 4
 
 
 def as_object(value: object, description: str) -> JsonObject:
@@ -359,6 +379,14 @@ class ModelAdapter(ABC):
 
     def request_headers(self) -> dict[str, str]:
         return self._headers
+
+    def output_limit(self, request: SamplingRequest) -> int | None:
+        return request.max_output_tokens or self.max_output_tokens or request.model_info.max_output_tokens
+
+    def measure_input(self, request: SamplingRequest) -> int:
+        disabled = self._disabled_tool_capabilities.get(request.model_selection.model_id, set())
+        body = self.request_body(request, WireTools(request.tools, disabled=disabled))
+        return estimated_input_tokens(body)
 
     async def stream(self, request: SamplingRequest, /) -> AsyncGenerator[SamplingEvent, None]:
         if request.model_selection.connection_id != self.connection_id:

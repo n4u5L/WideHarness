@@ -4,11 +4,20 @@ import base64
 import io
 import json
 import math
+from asyncio import CancelledError, create_task, shield, to_thread
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from threading import Event
 
+from . import apply_patch
 from .environment_selection import EnvironmentUnavailableError, TurnEnvironment
-from .tool_context import FunctionToolPayload, RespondToModel, ToolInvocation
+from .model_info import InputModality
+from .tool_name import ToolName
+from .tool_types import (
+    CustomToolPayload, FunctionToolPayload, PatchOperationPayload, RespondToModel,
+    ToolBinding, ToolInvocation, ToolSpecification,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,10 +37,10 @@ class ImageToolResult:
 
 
 def function_arguments(invocation: ToolInvocation) -> dict:
-    if not isinstance(invocation.payload, FunctionToolPayload):
+    if not isinstance(invocation.call.payload, FunctionToolPayload):
         raise RespondToModel("Expected JSON function arguments")
     try:
-        values = json.loads(invocation.payload.arguments)
+        values = json.loads(invocation.call.payload.arguments)
     except ValueError as error:
         raise RespondToModel(f"Invalid JSON arguments: {error}") from error
     if not isinstance(values, dict):
@@ -43,7 +52,7 @@ def local_environment(invocation: ToolInvocation, environment_id: object) -> Tur
     if environment_id is not None and not isinstance(environment_id, str):
         raise RespondToModel("environment_id must be a string or null")
     try:
-        environment = invocation.step_context.environments.resolve_tool_environment(environment_id)
+        environment = invocation.step.environments.resolve_tool_environment(environment_id)
     except (KeyError, EnvironmentUnavailableError) as error:
         raise RespondToModel(str(error)) from error
     if environment.environment.is_remote():
@@ -127,3 +136,93 @@ def load_image(path: Path, *, original: bool) -> ImageToolResult:
             )
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise RespondToModel(f"Unable to decode image {path}: {error}") from error
+
+
+def patch_tool(multi_environment: bool) -> ToolBinding:
+    parameters = file_parameters(
+        "patch", "Patch starting with *** Begin Patch and ending with *** End Patch. Use *** Add File: path, "
+        "*** Delete File: path, or *** Update File: path. For updates, use @@ context and lines prefixed "
+        "with space, +, or -. Use *** Move to: path to rename and *** End of File to anchor at file end.",
+        environment=multi_environment,
+    )
+    return ToolBinding(
+        specification=ToolSpecification(
+            name=apply_patch.TOOL_NAME, description="Apply a verified Codex-style patch to local files.",
+            parameters=parameters, freeform_grammar=apply_patch.patch_grammar(multi_environment),
+            strict_parameters=True,
+        ),
+        execute=_apply_patch,
+    )
+
+
+def view_image_tool(*, multi_environment: bool, original_detail: bool, unified_image_budget: bool) -> ToolBinding:
+    parameters = file_parameters(
+        "path", "Absolute path or a path relative to the selected execution environment's working directory",
+        environment=multi_environment,
+        extra={"detail": {"type": "string", "enum": ["high", "original"]}}
+        if original_detail or unified_image_budget else None,
+    )
+    return ToolBinding(
+        specification=ToolSpecification(
+            name=ToolName(name="view_image"), description="Read a local image and attach it to the model's context.",
+            parameters=parameters, strict_parameters=True,
+        ),
+        execute=partial(_view_image, original_detail=original_detail, unified_image_budget=unified_image_budget),
+    )
+
+
+async def _apply_patch(invocation: ToolInvocation) -> dict:
+    payload = invocation.call.payload
+    try:
+        if isinstance(payload, PatchOperationPayload):
+            patch = apply_patch.parse_patch_operation(payload.operation)
+            environment = local_environment(invocation, None)
+            workspace_roots = tuple(map(Path, environment.config.workspace_roots or (environment.selection.cwd,)))
+        else:
+            values = {"patch": payload.input} if isinstance(payload, CustomToolPayload) else function_arguments(invocation)
+            text = values.get("patch")
+            if not isinstance(text, str) or not text:
+                raise RespondToModel("apply_patch requires a nonempty patch string")
+            patch = apply_patch.parse_patch(text)
+            environment_id = values.get("environment_id")
+            if environment_id is not None and patch.environment_id not in (None, environment_id):
+                raise RespondToModel("Patch and function arguments disagree on the environment ID")
+            environment = local_environment(invocation, environment_id if environment_id is not None else patch.environment_id)
+            workspace_roots = None
+        cancelled = Event()
+        task = create_task(to_thread(
+            apply_patch.apply_patch, patch, Path(environment.selection.cwd),
+            cancelled=cancelled, workspace_roots=workspace_roots,
+        ))
+        # Once writes begin, wait for their result so the transcript accounts for committed changes.
+        while True:
+            try:
+                return await shield(task)
+            except CancelledError:
+                cancelled.set()
+                if task.cancelled():
+                    raise
+    except (ValueError, OSError) as error:
+        raise RespondToModel(str(error)) from error
+
+
+async def _view_image(
+    invocation: ToolInvocation, *, original_detail: bool, unified_image_budget: bool,
+) -> ImageToolResult:
+    if InputModality.IMAGE not in (invocation.step.model_info.input_modalities or ()):
+        raise RespondToModel("The selected model does not support image inputs")
+    values = function_arguments(invocation)
+    detail = values.get("detail")
+    if detail not in (None, "high", "original"):
+        raise RespondToModel("view_image.detail must be high or original")
+    path = values.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise RespondToModel("view_image requires a nonempty file path")
+    environment = local_environment(invocation, values.get("environment_id"))
+    original = unified_image_budget or (
+        original_detail and detail == "original"
+    )
+    try:
+        return await to_thread(load_image, Path(environment.selection.cwd) / path, original=original)
+    except (OSError, ValueError) as error:
+        raise RespondToModel(str(error)) from error

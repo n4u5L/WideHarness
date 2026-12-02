@@ -17,15 +17,15 @@ from .environment_selection import EnvironmentUnavailableError, TurnEnvironment
 from .exec_process import UnifiedExecError
 from .process_manager import ExecCommandToolOutput, ShellBatchOutput, ShellCommandResult, WriteStdinRequest
 from .shell import LocalShellEnvironment, ShellInvocation
-from .tool_context import FunctionToolPayload, RespondToModel, ShellBatchPayload, ToolInvocation
 from .tool_name import ToolName
 from .tool_policy import ToolPolicy
-from .tool_registry import ToolSpecification
+from .tool_types import FunctionToolPayload, RespondToModel, ShellBatchPayload, ToolBinding, ToolInvocation, ToolSpecification
 
 
 DEFAULT_EXEC_YIELD_TIME_MS = 10_000
 DEFAULT_EXEC_COMMAND_TIMEOUT_MS = 10_000
 EXEC_COMMAND = ToolName(name="exec_command")
+WRITE_STDIN = ToolName(name="write_stdin")
 
 _COMMAND_OUTPUT_SCHEMA = json.dumps({
     "type": "object",
@@ -215,17 +215,6 @@ class ExecCommandHandler:
     options: ExecCommandHandlerOptions
     lifetime: ExecCommandLifetime
 
-    @classmethod
-    def new(cls, options: ExecCommandHandlerOptions) -> ExecCommandHandler:
-        return cls(options=options, lifetime=ExecCommandLifetime.INTERACTIVE)
-
-    @classmethod
-    def one_shot(cls, options: ExecCommandHandlerOptions) -> ExecCommandHandler:
-        return cls(options=options, lifetime=ExecCommandLifetime.ONE_SHOT)
-
-    def tool_name(self) -> ToolName:
-        return EXEC_COMMAND
-
     def model_specification(self) -> ToolSpecification:
         properties = {
             "cmd": {"type": "string", "description": "Shell command to run."},
@@ -251,14 +240,11 @@ class ExecCommandHandler:
                 "type": "integer", "minimum": 0, "description": "Maximum time to wait for completion.",
             }
         return ToolSpecification(
-            name=self.tool_name(), description=description, parameters=_function_parameters(properties, ("cmd",)),
+            name=EXEC_COMMAND, description=description, parameters=_function_parameters(properties, ("cmd",)),
             strict_parameters=True,
             output_schema=_COMMAND_OUTPUT_SCHEMA,
             accepts_shell_batch=self.options.allow_shell_batch,
         )
-
-    def supports_parallel_tool_calls(self) -> bool:
-        return True
 
     def parse_command(
         self, args: ExecCommandArgs, turn_environment: TurnEnvironment
@@ -266,10 +252,10 @@ class ExecCommandHandler:
         return ParsedExecCommand.parse(args, turn_environment, allow_tty=self.options.allow_tty)
 
     async def handle(self, invocation: ToolInvocation) -> ExecCommandToolOutput | ShellBatchOutput:
-        policy = invocation.session.tool_policy
-        _check_local_exec_policy(policy, self.tool_name())
-        if isinstance(invocation.payload, ShellBatchPayload):
-            return await self._run_shell_batch(invocation, invocation.payload.action)
+        policy = invocation.step.tool_policy
+        _check_local_exec_policy(policy, EXEC_COMMAND)
+        if isinstance(invocation.call.payload, ShellBatchPayload):
+            return await self._run_shell_batch(invocation, invocation.call.payload.action)
         if policy.require_unified_exec and self.lifetime is ExecCommandLifetime.ONE_SHOT:
             raise RespondToModel("one-shot exec_command is disabled by the thread policy")
         values = _function_arguments(invocation)
@@ -301,9 +287,9 @@ class ExecCommandHandler:
             with _cancel_on_request(invocation.cancellation_token):
                 if prepared.completion_timeout_ms is not None:
                     return await manager.exec_command_to_completion(
-                        prepared, call_id=invocation.call_id
+                        prepared, call_id=invocation.call.call_id
                     )
-                return await manager.exec_command(prepared, call_id=invocation.call_id)
+                return await manager.exec_command(prepared, call_id=invocation.call.call_id)
         except UnifiedExecError as error:
             raise RespondToModel(f"exec_command failed: {error}") from error
 
@@ -339,7 +325,7 @@ class ExecCommandHandler:
                     args = ExecCommandArgs(cmd=command, timeout_ms=remaining_ms)
                     prepared = self.parse_command(args, environment).prepare(ExecCommandLifetime.ONE_SHOT)
                     result = await invocation.session.unified_exec_manager.exec_command_to_completion(
-                        replace(prepared, split_stderr=True), call_id=invocation.call_id,
+                        replace(prepared, split_stderr=True), call_id=invocation.call.call_id,
                     )
                 except (UnicodeError, UnifiedExecError, RespondToModel) as error:
                     results.append(ShellCommandResult(stdout="", stderr=str(error), exit_code=1))
@@ -355,22 +341,17 @@ class ExecCommandHandler:
 
 def _resolve_environment(invocation: ToolInvocation, environment_id: str | None) -> TurnEnvironment:
     try:
-        return invocation.step_context.environments.resolve_tool_environment(environment_id)
+        return invocation.step.environments.resolve_tool_environment(environment_id)
     except KeyError as error:
         raise RespondToModel(error.args[0]) from error
     except EnvironmentUnavailableError as error:
         raise RespondToModel(str(error)) from error
 
 
-class WriteStdinHandler:
-    __slots__ = ()
-
-    def tool_name(self) -> ToolName:
-        return ToolName(name="write_stdin")
-
-    def model_specification(self) -> ToolSpecification:
-        return ToolSpecification(
-            name=self.tool_name(),
+def write_stdin_tool() -> ToolBinding:
+    return ToolBinding(
+        specification=ToolSpecification(
+            name=WRITE_STDIN,
             description="Write to an existing exec_command session and return its latest output.",
             parameters=_function_parameters({
                 "session_id": {"type": "integer", "description": "Session ID returned by exec_command."},
@@ -380,39 +361,40 @@ class WriteStdinHandler:
             }, ("session_id",)),
             strict_parameters=True,
             output_schema=_COMMAND_OUTPUT_SCHEMA,
-        )
+        ),
+        execute=_write_stdin,
+        parallel=True,
+    )
 
-    def supports_parallel_tool_calls(self) -> bool:
-        return True
 
-    async def handle(self, invocation: ToolInvocation) -> ExecCommandToolOutput:
-        _check_local_exec_policy(invocation.session.tool_policy, self.tool_name())
-        values = _function_arguments(invocation)
-        process_id = values.get("session_id")
-        if type(process_id) is not int or not -(2**31) <= process_id < 2**31:
-            raise RespondToModel("session_id must be a signed 32-bit integer")
+async def _write_stdin(invocation: ToolInvocation) -> ExecCommandToolOutput:
+    _check_local_exec_policy(invocation.step.tool_policy, WRITE_STDIN)
+    values = _function_arguments(invocation)
+    process_id = values.get("session_id")
+    if type(process_id) is not int or not -(2**31) <= process_id < 2**31:
+        raise RespondToModel("session_id must be a signed 32-bit integer")
 
-        manager = invocation.session.unified_exec_manager
+    manager = invocation.session.unified_exec_manager
+    try:
+        # The live terminal stays bound to its original executor, not this step's selection.
+        terminal = manager.resolve_terminal(process_id)
         try:
-            # The live terminal stays bound to its original executor, not this step's selection.
-            terminal = manager.resolve_terminal(process_id)
-            try:
-                request = WriteStdinRequest(
-                    terminal=terminal,
-                    input="" if values.get("chars") is None else values["chars"],
-                    **{
-                        name: values[name]
-                        for name in ("yield_time_ms", "max_output_tokens")
-                        if values.get(name) is not None
-                    },
-                )
-                request.input.encode()
-            except (TypeError, ValueError) as error:
-                raise RespondToModel(f"invalid write_stdin arguments: {error}") from error
-            with _cancel_on_request(invocation.cancellation_token):
-                return await manager.write_stdin(request)
-        except UnifiedExecError as error:
-            raise RespondToModel(f"write_stdin failed: {error}") from error
+            request = WriteStdinRequest(
+                terminal=terminal,
+                input="" if values.get("chars") is None else values["chars"],
+                **{
+                    name: values[name]
+                    for name in ("yield_time_ms", "max_output_tokens")
+                    if values.get(name) is not None
+                },
+            )
+            request.input.encode()
+        except (TypeError, ValueError) as error:
+            raise RespondToModel(f"invalid write_stdin arguments: {error}") from error
+        with _cancel_on_request(invocation.cancellation_token):
+            return await manager.write_stdin(request)
+    except UnifiedExecError as error:
+        raise RespondToModel(f"write_stdin failed: {error}") from error
 
 
 def _check_local_exec_policy(policy: ToolPolicy, name: ToolName) -> None:
@@ -433,9 +415,9 @@ def _reject_permission_overrides(values: dict[str, Any]) -> None:
 
 
 def _function_arguments(invocation: ToolInvocation) -> dict[str, Any]:
-    payload = invocation.payload
+    payload = invocation.call.payload
     if not isinstance(payload, FunctionToolPayload):
-        raise RespondToModel(f"{invocation.tool_name.name} handler received unsupported payload")
+        raise RespondToModel(f"{invocation.call.tool_name.name} handler received unsupported payload")
     try:
         values = json.loads(
             payload.arguments, object_pairs_hook=_unique_object, parse_constant=_reject_constant

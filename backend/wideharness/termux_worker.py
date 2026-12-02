@@ -110,6 +110,10 @@ async def _run() -> None:
                             chat_reasoning_level=command.get("chat_reasoning_level"),
                             workspace_id=command.get("workspace_id"),
                             input_modalities=command.get("input_modalities"),
+                            context_window_tokens=command.get("context_window_tokens"),
+                            max_input_tokens=command.get("max_input_tokens"),
+                            max_output_tokens=command.get("max_output_tokens"),
+                            auto_compact_token_limit=command.get("auto_compact_token_limit"),
                         )
                     case "cancel_turn":
                         backend.cancel_turn(thread_id=thread_id, turn_id=command["turn_id"])

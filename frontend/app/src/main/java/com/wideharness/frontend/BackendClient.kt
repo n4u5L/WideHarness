@@ -38,6 +38,7 @@ internal data class BackendModelConfig(
     val modelId: String,
     val reasoningLevel: ReasoningLevel? = null,
     val inputModalities: List<Modality> = listOf(Modality.TEXT),
+    val contextWindowTokens: Int? = null,
 )
 
 internal class BackendClient(private val startWorker: (Boolean) -> Process, private val scope: CoroutineScope) {
@@ -73,6 +74,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
                 put("model_id", config.modelId)
                 config.reasoningLevel?.let { put("reasoning_level", it.effort) }
                 put("input_modalities", JsonArray(config.inputModalities.map { JsonPrimitive(it.name.lowercase()) }))
+                config.contextWindowTokens?.let { put("context_window_tokens", it) }
                 put("title", conversation.title)
                 conversation.reasoningLevel?.let { put("chat_reasoning_level", it.name) }
                 conversation.workspaceId?.let { put("workspace_id", it) }

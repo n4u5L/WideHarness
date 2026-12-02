@@ -41,6 +41,15 @@ class ModelAPIError(RuntimeError):
         self.param = param
         self.validation_issues = validation_issues
 
+    @property
+    def context_window_exceeded(self) -> bool:
+        if self.code in ("context_length_exceeded", "context_window_exceeded", "max_input_tokens_exceeded"):
+            return True
+        if self.status not in (None, 400, 413):
+            return False
+        message = str(self).lower()
+        return message.startswith(("prompt is too long:", "the input token count ")) and "token" in message
+
 
 _TERMINAL_ERRORS = frozenset({
     "insufficient_quota", "billing_hard_limit_reached", "context_length_exceeded",

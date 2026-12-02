@@ -25,6 +25,7 @@ import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.provider.ModelProvider
+import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.DisplaySetting
@@ -297,6 +298,7 @@ internal class FrontendState(
             modelId = modelKey.modelId,
             reasoningLevel = reasoningLevel.takeIf { ModelAbility.REASONING in model.abilities },
             inputModalities = model.inputModalities,
+            contextWindowTokens = ModelRegistry.MODEL_CONTEXT_LENGTH.getData(modelKey.modelId)?.takeIf { it > 0 },
         )
     }
 
