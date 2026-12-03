@@ -1,6 +1,7 @@
 """Set up child process ownership before replacing the startup helper."""
 
 import ctypes
+import json
 import os
 import signal
 import sys
@@ -22,7 +23,8 @@ def main() -> None:
     status_fd = int(sys.argv[1])
     parent_pid = int(sys.argv[2])
     tty = sys.argv[3] == "tty"
-    argv = sys.argv[4:]
+    linker_environment = json.loads(sys.argv[4])
+    argv = sys.argv[5:]
     try:
         os.set_inheritable(status_fd, False)
         if tty:
@@ -38,7 +40,7 @@ def main() -> None:
             signal.pthread_sigmask(signal.SIG_SETMASK, [])
         set_parent_death_signal(parent_pid)
         os.write(status_fd, b"\0")
-        os.execve(argv[0], argv, os.environ)
+        os.execve(argv[0], argv, os.environ | linker_environment)
     except (OSError, ValueError) as error:
         os.write(status_fd, str(error).encode(errors="replace")[:2048])
         os._exit(127)

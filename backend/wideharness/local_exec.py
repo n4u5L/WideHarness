@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import signal
 import subprocess
@@ -43,6 +44,10 @@ class TermuxExecEnvironment(TermuxShellEnvironment):
     def __post_init__(self) -> None:
         TermuxShellEnvironment.__post_init__(self)
         platform = {k: v for k, v in self.platform_environment.items() if k in _PLATFORM_VARIABLES}
+        if self.platform_environment.get("WIDEHARNESS_PRIVATE_RUNTIME") == "1":
+            for key in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
+                if (value := self.platform_environment.get(f"WIDEHARNESS_TERMUX_{key}")) is not None:
+                    platform[key] = value
         if any(not isinstance(value, str) or "\0" in value for value in platform.values()):
             raise ValueError("platform environment values must be strings without null characters")
         object.__setattr__(self, "platform_environment", MappingProxyType(platform))
@@ -250,10 +255,16 @@ async def _start_owned_process(
     try:
         try:
             os.set_blocking(status_reader, False)
+            helper_environment = env.copy()
+            linker_environment = {}
+            if os.environ.get("WIDEHARNESS_PRIVATE_RUNTIME") == "1":
+                for key in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
+                    if key in helper_environment:
+                        linker_environment[key] = helper_environment.pop(key)
             process = subprocess.Popen(
-                (sys.executable, "-I", "-S", str(_EXEC_CHILD), str(status_writer), str(os.getpid()),
-                 "tty" if tty else "pipe", *prepared.argv),
-                cwd=prepared.cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                (sys.executable, "-I", "-S", "-B", str(_EXEC_CHILD), str(status_writer), str(os.getpid()),
+                 "tty" if tty else "pipe", json.dumps(linker_environment), *prepared.argv),
+                cwd=prepared.cwd, env=helper_environment, stdin=stdin, stdout=stdout, stderr=stderr,
                 pass_fds=(status_writer,), start_new_session=True,
             )
             handle = _LocalProcess(process, output, tty=tty, stderr=stderr_output)

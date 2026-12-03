@@ -2,22 +2,6 @@ plugins {
     id "com.android.application"
 }
 
-def wideHarnessAssets = layout.buildDirectory.dir("generated/wideHarnessAssets")
-def stageWideHarnessBackend = tasks.register("stageWideHarnessBackend", Sync) {
-    from(rootProject.file("backend/wideharness")) {
-        include "**/*.py"
-        into "wideharness_backend/wideharness"
-    }
-    from(rootProject.file("backend/requirements.txt")) {
-        into "wideharness_backend"
-    }
-    into wideHarnessAssets
-}
-
-tasks.matching { it.name == "preBuild" }.configureEach {
-    dependsOn stageWideHarnessBackend
-}
-
 ext {
     // The packageVariant defines the bootstrap variant that will be included in the app APK.
     // This must be supported by com.termux.shared.termux.TermuxBootstrap.PackageVariant or app will
@@ -26,6 +10,29 @@ ext {
     // by replacing $PREFIX since app code is dependant on the variant used to build the APK.
     // Currently supported values are: [ "apt-android-7" "apt-android-5" ]
     packageVariant = System.getenv("TERMUX_PACKAGE_VARIANT") ?: "apt-android-7" // Default: "apt-android-7"
+}
+
+def wideHarnessAssets = layout.buildDirectory.dir("generated/wideHarnessAssets")
+def wideHarnessBackend = rootProject.file("backend")
+def wideHarnessRuntimeOutput = wideHarnessAssets.map { it.dir("wideharness_backend") }
+def wideHarnessRuntimeCache = layout.buildDirectory.dir("wideHarnessRuntimeCache")
+def buildPython = providers.environmentVariable("WIDEHARNESS_BUILD_PYTHON").orElse(
+    System.getProperty("os.name").startsWith("Windows") ? "python" : "python3")
+def stageWideHarnessBackend = tasks.register("stageWideHarnessBackend", Exec) {
+    inputs.file(new File(wideHarnessBackend, "package_android_runtime.py"))
+    inputs.file(new File(wideHarnessBackend, "android-runtime.lock.json"))
+    inputs.file(new File(wideHarnessBackend, "requirements.txt"))
+    inputs.files(fileTree(wideHarnessBackend) { include "wideharness/**/*.py" })
+    inputs.property("packageVariant", project.ext.packageVariant)
+    outputs.dir(wideHarnessRuntimeOutput)
+    localState.register(wideHarnessRuntimeCache)
+    commandLine buildPython.get(), "-B", new File(wideHarnessBackend, "package_android_runtime.py"),
+        "--output", wideHarnessRuntimeOutput.get().asFile, "--cache", wideHarnessRuntimeCache.get().asFile,
+        "--variant", project.ext.packageVariant
+}
+
+tasks.matching { it.name == "preBuild" || (it.name.startsWith("merge") && it.name.endsWith("Assets")) }.configureEach {
+    dependsOn stageWideHarnessBackend
 }
 
 android {

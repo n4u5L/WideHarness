@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -64,7 +65,7 @@ final class TermuxInstaller {
     private static final String LOG_TAG = "TermuxInstaller";
 
     /** Performs bootstrap setup if necessary. */
-    static void setupBootstrapIfNeeded(final Activity activity, final Runnable whenDone) {
+    static void setupBootstrapIfNeeded(final Activity activity, final boolean failsafe, final Runnable whenDone) {
         String bootstrapErrorMessage;
         Error filesDirectoryAccessibleError;
 
@@ -104,27 +105,21 @@ final class TermuxInstaller {
             return;
         }
 
-        // If prefix directory exists, even if its a symlink to a valid directory and symlink is not broken/dangling
-        if (FileUtils.directoryFileExists(TERMUX_PREFIX_DIR_PATH, true)) {
-            if (TermuxFileUtils.isTermuxPrefixDirectoryEmpty()) {
-                Logger.logInfo(LOG_TAG, "The termux prefix directory \"" + TERMUX_PREFIX_DIR_PATH + "\" exists but is empty or only contains specific unimportant files.");
-            } else {
-                whenDone.run();
-                return;
-            }
-        } else if (FileUtils.fileExists(TERMUX_PREFIX_DIR_PATH, false)) {
-            Logger.logInfo(LOG_TAG, "The termux prefix directory \"" + TERMUX_PREFIX_DIR_PATH + "\" does not exist but another file exists at its destination.");
+        boolean existing = FileUtils.directoryFileExists(TERMUX_PREFIX_DIR_PATH, true) && !TermuxFileUtils.isTermuxPrefixDirectoryEmpty();
+        if (failsafe && existing) {
+            whenDone.run();
+            return;
         }
-
-        final ProgressDialog progress = ProgressDialog.show(activity, null, activity.getString(R.string.bootstrap_installer_body), true, false);
+        final ProgressDialog progress = existing ? null : ProgressDialog.show(activity, null,
+            activity.getString(R.string.bootstrap_installer_body), true, false);
         new Thread(() -> {
             try {
                 ensureBootstrap(activity);
                 activity.runOnUiThread(whenDone);
             } catch (Exception e) {
-                showBootstrapErrorDialog(activity, whenDone, Logger.getStackTracesMarkdownString(null, Logger.getStackTracesStringArray(e)));
+                showBootstrapErrorDialog(activity, failsafe, whenDone, e);
             } finally {
-                activity.runOnUiThread(() -> {
+                if (progress != null) activity.runOnUiThread(() -> {
                     try {
                         progress.dismiss();
                     } catch (RuntimeException ignored) {
@@ -140,7 +135,13 @@ final class TermuxInstaller {
         }
         Error directoryError = TermuxFileUtils.isTermuxFilesDirectoryAccessible(context, true, true);
         if (directoryError != null) throw new IOException(Error.getMinimalErrorString(directoryError));
-        if (FileUtils.directoryFileExists(TERMUX_PREFIX_DIR_PATH, true) && !TermuxFileUtils.isTermuxPrefixDirectoryEmpty()) return;
+        if (FileUtils.directoryFileExists(TERMUX_PREFIX_DIR_PATH, true) && !TermuxFileUtils.isTermuxPrefixDirectoryEmpty()) {
+            validateBootstrap(context);
+            return;
+        }
+        if (FileUtils.fileExists(TERMUX_PREFIX_DIR_PATH, false) && !FileUtils.directoryFileExists(TERMUX_PREFIX_DIR_PATH, false)) {
+            throw new IOException("Termux prefix is not a directory: " + TERMUX_PREFIX_DIR_PATH);
+        }
 
         Logger.logInfo(LOG_TAG, "Installing " + TermuxConstants.TERMUX_APP_NAME + " bootstrap packages.");
 
@@ -160,12 +161,6 @@ final class TermuxInstaller {
 
         // Create prefix staging directory if it does not already exist and set required permissions
         error = TermuxFileUtils.isTermuxPrefixStagingDirectoryAccessible(true, true);
-        if (error != null) {
-            throw new IOException(Error.getMinimalErrorString(error));
-        }
-
-        // Create prefix directory if it does not already exist and set required permissions
-        error = TermuxFileUtils.isTermuxPrefixDirectoryAccessible(true, true);
         if (error != null) {
             throw new IOException(Error.getMinimalErrorString(error));
         }
@@ -235,11 +230,60 @@ final class TermuxInstaller {
 
         Logger.logInfo(LOG_TAG, "Bootstrap packages installed successfully.");
 
-        // Recreate env file since termux prefix was wiped earlier
-        TermuxShellEnvironment.writeEnvironmentToFile(context);
+        validateBootstrap(context);
     }
 
-    public static void showBootstrapErrorDialog(Activity activity, Runnable whenDone, String message) {
+    private static void validateBootstrap(Context context) throws IOException {
+        File status = new File(TERMUX_PREFIX_DIR, "var/lib/dpkg/status");
+        if (!status.isFile() || !status.canRead() || status.length() == 0) {
+            throw new IOException("Termux package database is missing or unreadable: " + status);
+        }
+        for (String path : new String[] {TermuxConstants.TERMUX_HOME_DIR_PATH, TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH}) {
+            Error error = ensureDirectoryExists(new File(path));
+            if (error != null) throw new IOException(Error.getMinimalErrorString(error));
+        }
+        File environment = new File(TermuxConstants.TERMUX_ENV_FILE_PATH);
+        if (!environment.isFile() || environment.length() == 0) {
+            TermuxShellEnvironment.writeEnvironmentToFile(context);
+            if (!environment.isFile() || !environment.canRead() || environment.length() == 0) {
+                throw new IOException("Cannot restore the Termux environment file: " + environment);
+            }
+        }
+        verifyCommand(context, "sh", "-c", ":");
+        verifyCommand(context, "bash", "--version");
+        verifyCommand(context, "apt-get", "--version");
+        verifyCommand(context, "dpkg", "--version");
+    }
+
+    private static void verifyCommand(Context context, String executable, String... arguments) throws IOException {
+        File binary = new File(TERMUX_PREFIX_DIR, "bin/" + executable);
+        if (!binary.isFile() || !binary.canExecute()) {
+            throw new IOException("Termux base command is missing or not executable: " + binary);
+        }
+        List<String> command = new ArrayList<>();
+        command.add(binary.getPath());
+        java.util.Collections.addAll(command, arguments);
+        File devNull = new File("/dev/null");
+        ProcessBuilder builder = new ProcessBuilder(command).directory(new File(TermuxConstants.TERMUX_HOME_DIR_PATH))
+            .redirectInput(devNull).redirectOutput(devNull).redirectError(devNull);
+        builder.environment().remove("LD_LIBRARY_PATH");
+        builder.environment().remove("LD_PRELOAD");
+        builder.environment().putAll(new TermuxShellEnvironment().getEnvironment(context, false));
+        Process process = builder.start();
+        try {
+            if (!process.waitFor(10, TimeUnit.SECONDS) || process.exitValue() != 0) {
+                throw new IOException("Termux base command could not run: " + binary);
+            }
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Termux base command check was interrupted", error);
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    private static void showBootstrapErrorDialog(Activity activity, boolean failsafe, Runnable whenDone, Exception error) {
+        String message = Logger.getStackTracesMarkdownString(null, Logger.getStackTracesStringArray(error));
         Logger.logErrorExtended(LOG_TAG, "Bootstrap Error:\n" + message);
 
         // Send a notification with the exception so that the user knows why bootstrap setup failed
@@ -247,14 +291,15 @@ final class TermuxInstaller {
 
         activity.runOnUiThread(() -> {
             try {
-                new AlertDialog.Builder(activity).setTitle(R.string.bootstrap_error_title).setMessage(R.string.bootstrap_error_body)
+                new AlertDialog.Builder(activity).setTitle(R.string.bootstrap_error_title).setMessage(
+                    activity.getString(R.string.bootstrap_error_body) + "\n\n" + error.getMessage())
                     .setNegativeButton(R.string.bootstrap_error_abort, (dialog, which) -> {
                         dialog.dismiss();
                         activity.finish();
                     })
                     .setPositiveButton(R.string.bootstrap_error_try_again, (dialog, which) -> {
                         dialog.dismiss();
-                        TermuxInstaller.setupBootstrapIfNeeded(activity, whenDone);
+                        TermuxInstaller.setupBootstrapIfNeeded(activity, failsafe, whenDone);
                     }).show();
             } catch (WindowManager.BadTokenException e1) {
                 // Activity already dismissed - ignore.
