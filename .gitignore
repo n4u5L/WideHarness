@@ -23,7 +23,7 @@ local.properties
 .venv/
 __pycache__/
 *.py[cod]
-/backend/HANDOFF.md
+/HANDOFF.md
 
 # Signing files
 .signing/
