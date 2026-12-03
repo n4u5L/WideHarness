@@ -229,14 +229,14 @@ class ResponsesAdapter(ModelAdapter):
                     return self.opaque(request, item)
                 call_id = required_string(item.get("call_id"), "tool call ID")
                 return OutputItemDone(ToolCall(
-                    tool_name=EXEC_COMMAND, call_id=call_id, delivery_id=call_id,
+                    tool_name=EXEC_COMMAND, call_id=call_id, delivery_id=uuid4().hex,
                     payload=ShellBatchPayload(item.get("action")),
                     continuation_state=NativeItem(self.protocol, request.model_selection, item),
                 ))
             case "apply_patch_call":
                 call_id = required_string(item.get("call_id"), "tool call ID")
                 return OutputItemDone(ToolCall(
-                    tool_name=APPLY_PATCH, call_id=call_id, delivery_id=call_id,
+                    tool_name=APPLY_PATCH, call_id=call_id, delivery_id=uuid4().hex,
                     payload=PatchOperationPayload(item.get("operation")),
                     continuation_state=NativeItem(self.protocol, request.model_selection, item),
                 ))
@@ -247,7 +247,7 @@ class ResponsesAdapter(ModelAdapter):
                 name = required_string(item.get("name"), "tool name")
                 call_id = required_string(item.get("call_id"), "tool call ID")
                 return OutputItemDone(ToolCall(
-                    tool_name=tools.resolve(name), call_id=call_id, delivery_id=call_id,
+                    tool_name=tools.resolve(name), call_id=call_id, delivery_id=uuid4().hex,
                     payload=CustomToolPayload(text),
                     continuation_state=NativeItem(self.protocol, request.model_selection, item),
                 ))
@@ -279,6 +279,7 @@ class ResponsesAdapter(ModelAdapter):
     ) -> AsyncGenerator[SamplingEvent, None]:
         seen_indices: set[int] = set()
         seen_ids: set[str] = set()
+        done_items: list[tuple[JsonObject, object]] = []
         message_ids: dict[str | int, str] = {}
         has_calls = False
 
@@ -334,12 +335,18 @@ class ResponsesAdapter(ModelAdapter):
                         yield AssistantTextDelta(display_id, fragment)
                 case "response.output_item.done":
                     item = as_object(event.get("item"), "Responses output item")
-                    if (result := accept(item, event.get("output_index"))) is not None:
-                        yield result
+                    done_items.append((item, event.get("output_index")))
                 case "response.completed":
                     response = as_object(event.get("response"), "completed Responses response")
-                    for index, item in enumerate(array(response.get("output", []), "Responses output")):
-                        if (result := accept(as_object(item, "Responses output item"), index)) is not None:
+                    output = array(response.get("output", []), "Responses output")
+                    if output:
+                        items = [(as_object(item, "Responses output item"), index) for index, item in enumerate(output)]
+                    elif all(type(index) is int for _, index in done_items):
+                        items = sorted(done_items, key=lambda entry: entry[1])
+                    else:
+                        items = done_items
+                    for item, index in items:
+                        if (result := accept(item, index)) is not None:
                             yield result
                     end_turn = response.get("end_turn")
                     yield Completed(

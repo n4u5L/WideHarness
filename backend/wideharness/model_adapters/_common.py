@@ -10,6 +10,7 @@ from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -443,7 +444,7 @@ class ModelAdapter(ABC):
         name = required_string(name, "tool name")
         call_id = required_string(call_id, "tool call ID")
         return OutputItemDone(ToolCall(
-            tool_name=tools.resolve(name), call_id=call_id, delivery_id=call_id,
+            tool_name=tools.resolve(name), call_id=call_id, delivery_id=uuid4().hex,
             payload=FunctionToolPayload(arguments),
             continuation_state=NativeItem(self.protocol, request.model_selection, raw),
         ))

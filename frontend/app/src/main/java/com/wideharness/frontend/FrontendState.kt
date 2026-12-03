@@ -333,7 +333,11 @@ internal class FrontendState(
                         cacheConversation(latest.copy(
                             title = latest.title.ifBlank { conversation.title },
                             reasoningLevel = conversation.reasoningLevel,
-                            messages = latest.messages + message,
+                            messages = if (latest.messages.any { it.id == message.id }) {
+                                latest.messages
+                            } else {
+                                latest.messages + message
+                            },
                         ))
                         loadedMessages[conversationId] = true
                         turn.submitted.complete(true)
@@ -427,7 +431,11 @@ internal class FrontendState(
             is TermuxTurnEvent.AssistantMessage -> draft.finishText(event.messageId, event.text)
             is TermuxTurnEvent.ToolCall -> draft.addTool(event)
             is TermuxTurnEvent.ToolOutput -> draft.finishTool(event)
-            is TermuxTurnEvent.Completed -> return
+            is TermuxTurnEvent.Completed -> {
+                val messages = conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty()
+                if (draft.visibleParts().isNotEmpty() || messages.any { it.id == draft.id }) return
+                draft.finishText(null, event.text)
+            }
             is TermuxTurnEvent.Failed -> {
                 draft.clearDrafts()
                 backendErrors[conversationId] = event.error

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from asyncio import Event, Lock
+from asyncio import Event
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from .action_admission import ActionGate, ReviewAction
 from .environment_selection import ThreadEnvironments, TurnEnvironmentRequest, TurnEnvironmentSnapshot
 from .process_manager import UnifiedExecProcessManager
 from .tool_policy import ToolPolicy
@@ -100,10 +101,11 @@ class Session:
         "_store",
         "_history_cache",
         "_last_history_seq",
-        "_turn_lock",
         "_active_turn",
         "_on_conversation_item",
         "_on_assistant_text",
+        "action_gate",
+        "review_action",
     )
 
     def __init__(
@@ -117,6 +119,8 @@ class Session:
         tool_policy: ToolPolicy | None = None,
         on_conversation_item: Callable[[ConversationItem, str], None] | None = None,
         on_assistant_text: Callable[[AssistantTextUpdate, str], None] | None = None,
+        action_gate: ActionGate | None = None,
+        review_action: ReviewAction | None = None,
     ) -> None:
         if not isinstance(thread_id, str):
             raise TypeError("thread_id must be a string")
@@ -140,10 +144,11 @@ class Session:
         self._store = store
         self._history_cache: list[tuple[int, ConversationItem]] = []
         self._last_history_seq = 0
-        self._turn_lock = Lock()
         self._active_turn: ActiveTurn | None = None
         self._on_conversation_item = on_conversation_item
         self._on_assistant_text = on_assistant_text
+        self.action_gate = action_gate if action_gate is not None else ActionGate()
+        self.review_action = review_action
         self.select_model(selected_model)
 
     @property
@@ -238,17 +243,18 @@ class Session:
 
     @asynccontextmanager
     async def turn_scope(self, turn: TurnContext) -> AsyncIterator[ActiveTurn]:
-        """Serialize turns that share this thread's transcript."""
-        async with self._turn_lock:
-            active_turn = ActiveTurn(turn, self.tool_policy)
-            self._active_turn = active_turn
+        """Admit one turn to the thread transcript on the owner loop."""
+        if self._active_turn is not None:
+            raise ValueError("thread already has an active turn")
+        active_turn = ActiveTurn(turn, self.tool_policy)
+        self._active_turn = active_turn
+        try:
+            yield active_turn
+        finally:
             try:
-                yield active_turn
+                self.deliver_pending_input(active_turn)
             finally:
-                try:
-                    self.deliver_pending_input(active_turn)
-                finally:
-                    self._active_turn = None
+                self._active_turn = None
 
     def clone_history(self) -> tuple[ConversationItem, ...]:
         self._refresh_history()

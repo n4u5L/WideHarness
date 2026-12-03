@@ -6,20 +6,21 @@ import asyncio
 import json
 import math
 import posixpath
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from enum import Enum
-from pathlib import PurePosixPath
-from typing import Any, Never
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 from .environment_selection import EnvironmentUnavailableError, TurnEnvironment
-from .exec_process import UnifiedExecError
+from .exec_process import LocalExecBackend, UnifiedExecError
 from .process_manager import ExecCommandToolOutput, ShellBatchOutput, ShellCommandResult, WriteStdinRequest
 from .shell import LocalShellEnvironment, ShellInvocation
 from .tool_name import ToolName
 from .tool_policy import ToolPolicy
-from .tool_types import FunctionToolPayload, RespondToModel, ShellBatchPayload, ToolBinding, ToolInvocation, ToolSpecification
+from .tool_types import (
+    RespondToModel, ShellBatchPayload, ToolBinding, ToolEffectUnknown,
+    ToolFailureKind, ToolInvocation, ToolSpecification, function_arguments,
+)
 
 
 DEFAULT_EXEC_YIELD_TIME_MS = 10_000
@@ -85,8 +86,8 @@ class ExecCommandArgs:
     max_output_tokens: int | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.cmd, str):
-            raise TypeError("cmd must be a string")
+        if not isinstance(self.cmd, str) or not self.cmd.strip():
+            raise TypeError("cmd must be a nonempty string")
         for name in ("workdir", "shell"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, str):
@@ -168,6 +169,8 @@ class ParsedExecCommand:
         cls, args: ExecCommandArgs, turn_environment: TurnEnvironment, *, allow_tty: bool
     ) -> ParsedExecCommand:
         cwd = resolve_workdir(args.workdir, turn_environment)
+        if not Path(cwd).is_dir():
+            raise RespondToModel("workdir must be an existing directory")
         if args.tty and not allow_tty:
             raise RespondToModel("TTY execution is disabled by config; omit `tty` or set it to false.")
         return cls(turn_environment=turn_environment, args=args, cwd=cwd)
@@ -175,7 +178,12 @@ class ParsedExecCommand:
     def prepare(self, lifetime: ExecCommandLifetime) -> PreparedExecCommand:
         environment = self.turn_environment.environment
         if environment.is_remote() or not isinstance(environment, LocalShellEnvironment):
-            raise RespondToModel("the selected environment does not support local shell execution")
+            raise RespondToModel(
+                "the selected environment does not support local shell execution",
+                ToolFailureKind.RESTRICTION_UNAVAILABLE,
+            )
+        if not isinstance(environment, LocalExecBackend):
+            raise RespondToModel("local process execution is unavailable", ToolFailureKind.RESTRICTION_UNAVAILABLE)
 
         args = self.args
         resolved = get_command(args, environment, self.turn_environment.config.allow_login_shell)
@@ -236,9 +244,9 @@ class ExecCommandHandler:
                 properties["tty"] = {"type": "boolean", "description": "Allocate an interactive terminal."}
         else:
             description = "Run a shell command to completion or timeout and return its output and exit code."
-            properties["timeout_ms"] = {
-                "type": "integer", "minimum": 0, "description": "Maximum time to wait for completion.",
-            }
+        properties["timeout_ms"] = {
+            "type": "integer", "minimum": 0, "description": "Run to completion with this timeout. Requires tty=false.",
+        }
         return ToolSpecification(
             name=EXEC_COMMAND, description=description, parameters=_function_parameters(properties, ("cmd",)),
             strict_parameters=True,
@@ -257,8 +265,11 @@ class ExecCommandHandler:
         if isinstance(invocation.call.payload, ShellBatchPayload):
             return await self._run_shell_batch(invocation, invocation.call.payload.action)
         if policy.require_unified_exec and self.lifetime is ExecCommandLifetime.ONE_SHOT:
-            raise RespondToModel("one-shot exec_command is disabled by the thread policy")
-        values = _function_arguments(invocation)
+            raise RespondToModel("one-shot exec_command is disabled by the thread policy", ToolFailureKind.POLICY_DENIED)
+        values = function_arguments(invocation, (
+            *(field.name for field in fields(ExecCommandArgs)),
+            "environment_id", "sandbox_permissions", "additional_permissions", "justification", "prefix_rule",
+        ))
         _reject_permission_overrides(values)
 
         environment_id = values.get("environment_id")
@@ -281,21 +292,37 @@ class ExecCommandHandler:
         except (TypeError, ValueError) as error:
             raise RespondToModel(f"invalid exec_command arguments: {error}") from error
 
-        prepared = self.parse_command(args, turn_environment).prepare(self.lifetime)
+        lifetime = self.lifetime
+        if args.timeout_ms is not None:
+            if args.tty:
+                raise RespondToModel("timeout_ms cannot be combined with tty=true")
+            if policy.require_unified_exec:
+                raise RespondToModel("one-shot exec_command is disabled by the thread policy", ToolFailureKind.POLICY_DENIED)
+            lifetime = ExecCommandLifetime.ONE_SHOT
+        prepared = self.parse_command(args, turn_environment).prepare(lifetime)
+        await invocation.admit(turn_environment.selection.environment_id, str(prepared.cwd), {
+            "argv": list(prepared.argv), "tty": prepared.tty,
+            "timeout_ms": prepared.completion_timeout_ms, "yield_time_ms": prepared.yield_time_ms,
+        })
         manager = invocation.session.unified_exec_manager
         try:
-            with _cancel_on_request(invocation.cancellation_token):
-                if prepared.completion_timeout_ms is not None:
-                    return await manager.exec_command_to_completion(
-                        prepared, call_id=invocation.call.call_id
-                    )
-                return await manager.exec_command(prepared, call_id=invocation.call.call_id)
+            run = manager.exec_command if prepared.completion_timeout_ms is None else manager.exec_command_to_completion
+            result = await run(
+                prepared, call_id=invocation.call.call_id, turn_token=invocation.cancellation_token,
+                check_admission=invocation.check_admission,
+            )
         except UnifiedExecError as error:
-            raise RespondToModel(f"exec_command failed: {error}") from error
+            raise ToolEffectUnknown(f"exec_command could not verify its effects: {error}") from error
+        if result.timed_out:
+            raise ToolEffectUnknown("exec_command timed out after starting; its effects could not be verified")
+        return result
 
     async def _run_shell_batch(self, invocation: ToolInvocation, action: object) -> ShellBatchOutput:
         if not self.options.allow_shell_batch:
-            raise RespondToModel("This execution environment does not support non-interactive shell batches")
+            raise RespondToModel(
+                "This execution environment does not support non-interactive shell batches",
+                ToolFailureKind.RESTRICTION_UNAVAILABLE,
+            )
         if not isinstance(action, dict):
             raise RespondToModel("Expected a shell action object")
         commands = action.get("commands")
@@ -309,33 +336,44 @@ class ExecCommandHandler:
                 raise RespondToModel(f"{field} must be a nonnegative integer")
 
         environment = _resolve_environment(invocation, None)
-        loop = asyncio.get_running_loop()
         timeout_ms = action.get("timeout_ms")
         timeout_ms = DEFAULT_EXEC_COMMAND_TIMEOUT_MS if timeout_ms is None else timeout_ms
+        try:
+            prepared_commands = tuple(
+                self.parse_command(ExecCommandArgs(cmd=command), environment).prepare(ExecCommandLifetime.ONE_SHOT)
+                for command in commands
+            )
+            for command in commands:
+                command.encode()
+        except (TypeError, ValueError) as error:
+            raise RespondToModel(f"invalid shell batch: {error}") from error
+        await invocation.admit(environment.selection.environment_id, str(environment.selection.cwd), {
+            "commands": [list(prepared.argv) for prepared in prepared_commands],
+            "timeout_ms": timeout_ms, "max_output_length": action.get("max_output_length"),
+        })
+        loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_ms / 1000
         results = []
-        with _cancel_on_request(invocation.cancellation_token):
-            for command in commands:
-                remaining_ms = math.ceil((deadline - loop.time()) * 1000)
-                if remaining_ms <= 0:
-                    results.append(ShellCommandResult(stdout="", stderr="", exit_code=124, timed_out=True))
-                    continue
-                try:
-                    command.encode()
-                    args = ExecCommandArgs(cmd=command, timeout_ms=remaining_ms)
-                    prepared = self.parse_command(args, environment).prepare(ExecCommandLifetime.ONE_SHOT)
-                    result = await invocation.session.unified_exec_manager.exec_command_to_completion(
-                        replace(prepared, split_stderr=True), call_id=invocation.call.call_id,
-                    )
-                except (UnicodeError, UnifiedExecError, RespondToModel) as error:
-                    results.append(ShellCommandResult(stdout="", stderr=str(error), exit_code=1))
-                else:
-                    assert result.stderr is not None
-                    results.append(ShellCommandResult(
-                        stdout=result.raw_output.text, stderr=result.stderr.text,
-                        exit_code=result.exit_code if result.exit_code is not None else 1,
-                        timed_out=result.timed_out,
-                    ))
+        for prepared in prepared_commands:
+            remaining_ms = math.ceil((deadline - loop.time()) * 1000)
+            if remaining_ms <= 0:
+                results.append(ShellCommandResult(stdout="", stderr="", exit_code=124, timed_out=True))
+                continue
+            try:
+                result = await invocation.session.unified_exec_manager.exec_command_to_completion(
+                    replace(prepared, split_stderr=True, completion_timeout_ms=remaining_ms),
+                    call_id=invocation.call.call_id, turn_token=invocation.cancellation_token,
+                    check_admission=invocation.check_admission,
+                )
+            except UnifiedExecError as error:
+                raise ToolEffectUnknown(f"shell batch could not verify its effects: {error}") from error
+            if result.timed_out:
+                raise ToolEffectUnknown("a shell batch command timed out after starting; its effects could not be verified")
+            assert result.stderr is not None
+            results.append(ShellCommandResult(
+                stdout=result.raw_output.text, stderr=result.stderr.text,
+                exit_code=result.exit_code if result.exit_code is not None else 1,
+            ))
         return ShellBatchOutput(tuple(results))
 
 
@@ -345,7 +383,7 @@ def _resolve_environment(invocation: ToolInvocation, environment_id: str | None)
     except KeyError as error:
         raise RespondToModel(error.args[0]) from error
     except EnvironmentUnavailableError as error:
-        raise RespondToModel(str(error)) from error
+        raise RespondToModel(str(error), ToolFailureKind.RESTRICTION_UNAVAILABLE) from error
 
 
 def write_stdin_tool() -> ToolBinding:
@@ -363,13 +401,13 @@ def write_stdin_tool() -> ToolBinding:
             output_schema=_COMMAND_OUTPUT_SCHEMA,
         ),
         execute=_write_stdin,
-        parallel=True,
+        validates_before_admission=True,
     )
 
 
 async def _write_stdin(invocation: ToolInvocation) -> ExecCommandToolOutput:
     _check_local_exec_policy(invocation.step.tool_policy, WRITE_STDIN)
-    values = _function_arguments(invocation)
+    values = function_arguments(invocation, ("session_id", "chars", "yield_time_ms", "max_output_tokens"))
     process_id = values.get("session_id")
     if type(process_id) is not int or not -(2**31) <= process_id < 2**31:
         raise RespondToModel("session_id must be a signed 32-bit integer")
@@ -391,18 +429,29 @@ async def _write_stdin(invocation: ToolInvocation) -> ExecCommandToolOutput:
             request.input.encode()
         except (TypeError, ValueError) as error:
             raise RespondToModel(f"invalid write_stdin arguments: {error}") from error
-        with _cancel_on_request(invocation.cancellation_token):
-            return await manager.write_stdin(request)
+        manager.validate_stdin(request)
     except UnifiedExecError as error:
         raise RespondToModel(f"write_stdin failed: {error}") from error
+    await invocation.admit(terminal.environment_id, str(terminal.turn_environment.selection.cwd), {
+        "session_id": process_id, "chars": request.input, "yield_time_ms": request.yield_time_ms,
+    })
+    try:
+        return await manager.write_stdin(
+            request, turn_token=invocation.cancellation_token, check_admission=invocation.check_admission,
+        )
+    except UnifiedExecError as error:
+        if request.input:
+            raise ToolEffectUnknown(f"write_stdin could not verify its effects: {error}") from error
+        raise RespondToModel(f"write_stdin failed: {error}", ToolFailureKind.FAILED) from error
 
 
 def _check_local_exec_policy(policy: ToolPolicy, name: ToolName) -> None:
     if not policy.allows(name):
-        raise RespondToModel(f"{name.name} is disabled by the thread policy")
+        raise RespondToModel(f"{name.name} is disabled by the thread policy", ToolFailureKind.POLICY_DENIED)
     if policy.require_managed_sandbox:
         raise RespondToModel(
-            f"{name.name} requires a managed sandbox, unavailable in local execution"
+            f"{name.name} requires a managed sandbox, unavailable in local execution",
+            ToolFailureKind.RESTRICTION_UNAVAILABLE,
         )
 
 
@@ -411,53 +460,6 @@ def _reject_permission_overrides(values: dict[str, Any]) -> None:
         values.get(name) is not None
         for name in ("additional_permissions", "justification", "prefix_rule")
     ):
-        raise RespondToModel("local exec_command does not support permission overrides")
-
-
-def _function_arguments(invocation: ToolInvocation) -> dict[str, Any]:
-    payload = invocation.call.payload
-    if not isinstance(payload, FunctionToolPayload):
-        raise RespondToModel(f"{invocation.call.tool_name.name} handler received unsupported payload")
-    try:
-        values = json.loads(
-            payload.arguments, object_pairs_hook=_unique_object, parse_constant=_reject_constant
+        raise RespondToModel(
+            "local exec_command does not support permission overrides", ToolFailureKind.RESTRICTION_UNAVAILABLE,
         )
-    except (TypeError, ValueError, RecursionError) as error:
-        raise RespondToModel(f"failed to parse function arguments: {error}") from error
-    if not isinstance(values, dict):
-        raise RespondToModel("function arguments must be a JSON object")
-    return values
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON field {key!r}")
-        result[key] = value
-    return result
-
-
-def _reject_constant(value: str) -> Never:
-    raise ValueError(f"invalid JSON constant {value}")
-
-
-@contextmanager
-def _cancel_on_request(token: asyncio.Event) -> Iterator[None]:
-    if token.is_set():
-        raise asyncio.CancelledError
-    caller = asyncio.current_task()
-    assert caller is not None
-    initial_cancel_count = caller.cancelling()
-
-    async def watch() -> None:
-        await token.wait()
-        # Let the manager's normal task-cancellation path clean up an unfinished launch.
-        if caller.cancelling() == initial_cancel_count:
-            caller.cancel()
-
-    watcher = asyncio.create_task(watch())
-    try:
-        yield
-    finally:
-        watcher.cancel()

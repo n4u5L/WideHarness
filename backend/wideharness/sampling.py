@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
 
-from .compaction import measure_request, prepare_request
+from .compaction import ContextBudgetError, measure_request, prepare_request
 from .environment_selection import TurnEnvironmentSnapshot
 from .features import Feature, Features
 from .model_adapters import ModelAPIError
@@ -110,7 +110,6 @@ async def run_sampling_request(
         tools=step.model_tools,
     )
     scheduler = ToolScheduler(session, step, cancellation_token)
-    seen_calls: dict[tuple[bool, str], ToolCall] = {}
     interrupt = pending_input if features.enabled(Feature.INSTANT_INTERRUPT) else None
     rejected_limit = None
     attempt = 0
@@ -125,16 +124,18 @@ async def run_sampling_request(
         try:
             return await try_run_sampling_request(
                 session, client_session, request, scheduler, cancellation_token,
-                seen_calls=seen_calls, interrupt=interrupt, pending_input=pending_input,
-                buffer_output=features.enabled(Feature.AFTER_COMPLETE_RESPONSE),
+                interrupt=interrupt, pending_input=pending_input,
+                buffer_text=features.enabled(Feature.AFTER_COMPLETE_RESPONSE),
                 settle_response=settle_response,
             )
         except ModelAPIError as error:
-            if (
-                rejected_limit is not None or not error.context_window_exceeded
-                or session.history_position() != history_position
-            ):
+            if not error.context_window_exceeded:
                 raise
+            if (
+                step.model_info.auto_compact_token_limit is None
+                or rejected_limit is not None or session.history_position() != history_position
+            ):
+                raise ContextBudgetError("the model rejected the available context as too large") from error
             estimated_tokens = measure_request(request, client_session)
             rejected_limit = max(1, estimated_tokens - max(64, estimated_tokens // 10))
         except RetryableSamplingError:
@@ -161,23 +162,22 @@ async def try_run_sampling_request(
     scheduler: ToolScheduler,
     cancellation_token: asyncio.Event,
     *,
-    seen_calls: dict[tuple[bool, str], ToolCall],
     interrupt: asyncio.Event | None,
     pending_input: asyncio.Event,
-    buffer_output: bool,
+    buffer_text: bool,
     settle_response: ResponseSettlement | None,
 ) -> SamplingRequestResult:
     """Commit complete items, then record all dispatched tool outputs in order."""
     in_flight: list[ToolWork] = []
     buffered: list[OutputItemDone] = []
-    final_answer = last_message = None
+    final_answer = None
     message_parts: dict[tuple[str, AssistantPhase], list[str]] = {}
     drafts: set[str] = set()
     has_items = False
     completed: Completed | None = None
     status = ResponseStatus.FAILED
     aborting = False
-    accepted_calls = seen_calls.copy() if buffer_output else seen_calls
+    accepted_calls: dict[tuple[bool, str], ToolCall] = {}
 
     def accept(event: OutputItemDone) -> bool:
         item = event.item
@@ -203,10 +203,10 @@ async def try_run_sampling_request(
         return False
 
     def commit(event: OutputItemDone) -> None:
-        nonlocal has_items, final_answer, last_message
+        nonlocal has_items, final_answer
         has_items = True
         item = event.item
-        dispatch_tool = not (buffer_output and pending_input.is_set())
+        dispatch_tool = not (buffer_text and pending_input.is_set())
         session.record_conversation_items((item,))
         if isinstance(item, ToolCall):
             in_flight.append(scheduler.start(item, dispatch=dispatch_tool))
@@ -215,7 +215,6 @@ async def try_run_sampling_request(
             if message.message_id is not None:
                 drafts.discard(message.message_id)
                 message_parts.setdefault((message.message_id, message.phase), []).append(message.text)
-            last_message = message
             if message.is_final_answer:
                 final_answer = message
 
@@ -229,7 +228,7 @@ async def try_run_sampling_request(
                     completed = event
                     return
                 if isinstance(event, AssistantTextDelta):
-                    if not buffer_output and event.text:
+                    if not buffer_text and event.text:
                         drafts.add(event.message_id)
                         session.publish_assistant_text(event)
                     continue
@@ -238,10 +237,7 @@ async def try_run_sampling_request(
                 ):
                     raise SamplingProtocolError("unexpected sampling event")
                 if accept(event):
-                    if buffer_output:
-                        buffered.append(event)
-                    else:
-                        commit(event)
+                    buffered.append(event)
         raise RetryableSamplingError("model stream closed before completion")
 
     try:
@@ -304,11 +300,11 @@ async def try_run_sampling_request(
             cancel_tool_work(in_flight)
             raise
         finally:
-            await drain_in_flight(session, in_flight, aborting=aborting)
+            await drain_in_flight(session, in_flight, cancellation_token, aborting=aborting)
 
     if cancellation_token.is_set():
         raise asyncio.CancelledError
-    answer = final_answer or last_message
+    answer = final_answer
     answer_text = None
     if answer is not None:
         answer_text = (

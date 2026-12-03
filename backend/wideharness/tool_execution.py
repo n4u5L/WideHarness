@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
-from .exec_process import UnifiedExecError
+from .action_admission import ActionReview
 from .model_client import ToolCallFailure, ToolFailureKind, ToolOutput, tool_output
 from .process_manager import ExecCommandToolOutput
 from .session import Session
-from .tool_types import RespondToModel, ToolBinding, ToolCall, ToolInvocation
-from .unified_exec import EXEC_COMMAND
+from .tool_types import RespondToModel, ToolBinding, ToolCall, ToolEffectUnknown, ToolInvocation
 
 if TYPE_CHECKING:
     from .sampling import SamplingStep
@@ -22,11 +20,12 @@ class ToolDispatchError(RuntimeError):
     """An unexpected tool failure stopped the sampling step."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class ToolWork:
     call: ToolCall
-    task: asyncio.Future[ToolOutput]
-    started: asyncio.Event
+    task: asyncio.Future[ToolOutput] = field(init=False)
+    started: bool = False
+    finished_before_stop: bool = False
 
 
 class ToolScheduler:
@@ -40,48 +39,93 @@ class ToolScheduler:
         self._parallel_idle = asyncio.Event()
         self._parallel_idle.set()
         self._active_parallel = 0
+        self._parallel_slots = asyncio.Semaphore(session.action_gate.MAX_PARALLEL_ACTIONS)
 
     def start(self, call: ToolCall, *, dispatch: bool = True) -> ToolWork:
-        started = asyncio.Event()
+        work = ToolWork(call)
         if dispatch and not self._token.is_set():
             binding = self._step.tools.get(call.tool_name)
-            task = asyncio.create_task(self._run(call, binding, started))
+            work.task = asyncio.create_task(self._run(work, binding))
+            work.task.add_done_callback(_observe_task_error)
         else:
-            task = asyncio.get_running_loop().create_future()
-            task.set_result(_failure(call, "aborted before dispatch", ToolFailureKind.NOT_STARTED))
-        return ToolWork(call, task, started)
+            work.task = asyncio.get_running_loop().create_future()
+            work.task.set_result(_failure(call, "aborted before dispatch", ToolFailureKind.NOT_STARTED))
+        return work
 
-    async def _run(self, call: ToolCall, binding: ToolBinding | None, started: asyncio.Event) -> ToolOutput:
+    async def _run(self, work: ToolWork, binding: ToolBinding | None) -> ToolOutput:
         try:
             async with self._admission:
                 if binding is None or not binding.parallel:
                     await self._parallel_idle.wait()
-                    return await self._execute(call, binding, started)
+                    return await self._execute(work, binding)
+                await self._parallel_slots.acquire()
                 self._active_parallel += 1
                 self._parallel_idle.clear()
             try:
-                return await self._execute(call, binding, started)
+                return await self._execute(work, binding)
             finally:
                 self._active_parallel -= 1
+                self._parallel_slots.release()
                 if not self._active_parallel:
                     self._parallel_idle.set()
         except RespondToModel as error:
-            return _failure(call, str(error), ToolFailureKind.REJECTED)
+            return _failure(work.call, str(error), error.kind)
+        finally:
+            work.finished_before_stop = not self._token.is_set()
 
-    async def _execute(self, call: ToolCall, binding: ToolBinding | None, started: asyncio.Event) -> ToolOutput:
+    async def _execute(self, work: ToolWork, binding: ToolBinding | None) -> ToolOutput:
         if self._token.is_set():
             raise asyncio.CancelledError
-        started.set()
+        call = work.call
         name = call.tool_name
-        if not self._step.tool_policy.allows(name):
-            raise RespondToModel(f"{name.name} is disabled by the thread policy")
+        policy = self._step.tool_policy
+        if not policy.allows(name):
+            raise RespondToModel(f"{name.name} is disabled by the thread policy", ToolFailureKind.POLICY_DENIED)
+        if policy.require_managed_sandbox:
+            raise RespondToModel(
+                f"{name.name} requires an unavailable managed sandbox", ToolFailureKind.RESTRICTION_UNAVAILABLE,
+            )
         if binding is None:
-            raise RespondToModel(f"unknown tool: {name.name}")
-        if binding.requires_native_review:
-            raise RespondToModel(f"{name.name} requires native review, which is unavailable")
+            raise RespondToModel(f"unknown or unavailable tool: {name.name}", ToolFailureKind.UNKNOWN_TOOL)
+
+        def check_admission() -> None:
+            if work.started and self._token.is_set():
+                raise RespondToModel("turn stopped before the next action", ToolFailureKind.NOT_STARTED)
+            self._session.action_gate.check(self._token)
+
+        async def admit(environment_id: str | None, cwd: str | None, arguments: dict) -> None:
+            check_admission()
+            if work.started:
+                raise RuntimeError("an action cannot reuse an earlier admission")
+            if binding.requires_native_review or name in policy.approval_required_tools:
+                review = self._session.review_action
+                if review is None:
+                    raise RespondToModel("tool approval is unavailable", ToolFailureKind.RESTRICTION_UNAVAILABLE)
+                approved = await review(ActionReview(
+                    thread_id=self._step.turn.thread_id, turn_id=self._step.turn.sub_id,
+                    call_id=call.call_id, delivery_id=call.delivery_id, name=name.name, namespace=name.namespace,
+                    environment_id=environment_id, cwd=cwd, arguments=arguments,
+                ))
+                if not approved:
+                    raise RespondToModel("tool approval was denied", ToolFailureKind.APPROVAL_DENIED)
+            task = asyncio.current_task()
+            assert task is not None
+            await self._session.action_gate.admit(task, self._token, parallel=binding.parallel)
+            work.started = True
+
+        if not binding.validates_before_admission:
+            environment = self._step.environments.primary()
+            await admit(
+                environment.selection.environment_id if environment is not None else None,
+                str(environment.selection.cwd) if environment is not None else None,
+                asdict(call.payload),
+            )
         result = await binding.execute(ToolInvocation(
             session=self._session, step=self._step, cancellation_token=self._token, call=call,
+            admit=admit, check_admission=check_admission,
         ))
+        if self._token.is_set() and isinstance(result, ExecCommandToolOutput) and result.process_id is not None:
+            await self._session.unified_exec_manager.terminate_process(result.process_id)
         return tool_output(call, result)
 
 
@@ -89,45 +133,58 @@ def _failure(call: ToolCall, message: str, kind: ToolFailureKind) -> ToolOutput:
     return tool_output(call, ToolCallFailure(message, kind))
 
 
+def _observe_task_error(task: asyncio.Future[ToolOutput]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 def cancel_tool_work(in_flight: list[ToolWork]) -> None:
     for work in in_flight:
         task = work.task
-        if isinstance(task, asyncio.Task) and not task.done() and not task.cancelling():
+        if isinstance(task, asyncio.Task) and not work.started and not task.done() and not task.cancelling():
             task.cancel()
 
 
 async def drain_in_flight(
-    session: Session, in_flight: list[ToolWork], *, aborting: bool = False,
+    session: Session, in_flight: list[ToolWork], cancellation_token: asyncio.Event, *, aborting: bool = False,
 ) -> None:
     """Commit results as their position in call order becomes available."""
-    cancelled = False
+    cancelled = cancellation_token.is_set()
     fatal_error = None
     persistence_error = None
     publish_error = None
     for work in in_flight:
-        while not work.task.done():
+        if not (aborting or cancelled or work.task.done()):
             try:
                 await asyncio.wait((work.task,))
             except asyncio.CancelledError:
                 cancelled = True
                 cancel_tool_work(in_flight)
-        try:
-            result = work.task.result()
-        except asyncio.CancelledError:
-            if work.started.is_set():
+        stopped = aborting or cancelled or cancellation_token.is_set()
+        if stopped and not (work.task.done() and work.finished_before_stop):
+            if work.started:
                 result = _failure(
-                    work.call, "tool call interrupted", ToolFailureKind.INTERRUPTED,
+                    work.call, "turn ended before the action's effects were verified", ToolFailureKind.INTERRUPTED,
                 )
             else:
                 result = _failure(
                     work.call, "tool call cancelled before dispatch", ToolFailureKind.NOT_STARTED,
                 )
-        except Exception as error:
-            if fatal_error is None:
-                fatal_error = error
-            result = _failure(
-                work.call, "tool dispatch failed", ToolFailureKind.FAILED,
-            )
+        else:
+            try:
+                result = work.task.result()
+            except asyncio.CancelledError:
+                fatal_error = fatal_error or ToolDispatchError("tool executor stopped without confirming its effects")
+                result = _failure(work.call, str(fatal_error), ToolFailureKind.EFFECT_UNKNOWN)
+            except ToolEffectUnknown as error:
+                fatal_error = fatal_error or error
+                result = _failure(work.call, str(error), ToolFailureKind.EFFECT_UNKNOWN)
+            except Exception as error:
+                fatal_error = fatal_error or error
+                result = _failure(
+                    work.call, "tool dispatch failed",
+                    ToolFailureKind.EFFECT_UNKNOWN if work.started else ToolFailureKind.FAILED,
+                )
         if persistence_error is None:
             try:
                 session.record_conversation_items((result,), publish=False)
@@ -140,17 +197,13 @@ async def drain_in_flight(
                         session.publish_conversation_items((result,))
                     except Exception as error:
                         publish_error = error
-        if (
-            persistence_error is not None and work.call.tool_name == EXEC_COMMAND
-            and isinstance(result.result, ExecCommandToolOutput) and result.result.process_id is not None
-        ):
-            with suppress(UnifiedExecError):
-                await session.unified_exec_manager.terminate_process(result.result.process_id)
     if persistence_error is not None:
         raise persistence_error
     if cancelled:
         raise asyncio.CancelledError
     if publish_error is not None:
         raise publish_error
+    if isinstance(fatal_error, ToolEffectUnknown):
+        raise fatal_error
     if fatal_error is not None and not aborting:
-        raise ToolDispatchError("tool dispatch failed") from fatal_error
+        raise ToolDispatchError("tool dispatch failed or its effects could not be verified") from fatal_error

@@ -15,6 +15,7 @@ class ToolPolicy:
     """
 
     allowed_tools: frozenset[ToolName] | None = None
+    approval_required_tools: frozenset[ToolName] = frozenset()
     # Omit core tools unless the thread and its ready environments use a managed sandbox.
     require_managed_sandbox: bool = False
     # Omit shell tools when unified exec is unavailable.
@@ -29,6 +30,10 @@ class ToolPolicy:
             or not all(isinstance(tool, ToolName) for tool in allowed_tools)
         ):
             raise TypeError("allowed_tools must be a frozenset of ToolName or None")
+        if not isinstance(self.approval_required_tools, frozenset) or not all(
+            isinstance(tool, ToolName) for tool in self.approval_required_tools
+        ):
+            raise TypeError("approval_required_tools must be a frozenset of ToolName")
 
         for name in (
             "require_managed_sandbox",

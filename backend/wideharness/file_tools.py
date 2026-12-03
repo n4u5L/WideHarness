@@ -4,8 +4,8 @@ import base64
 import io
 import json
 import math
-from asyncio import CancelledError, create_task, shield, to_thread
-from dataclasses import dataclass, field
+from asyncio import CancelledError, get_running_loop, shield, to_thread
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -15,8 +15,8 @@ from .environment_selection import EnvironmentUnavailableError, TurnEnvironment
 from .model_info import InputModality
 from .tool_name import ToolName
 from .tool_types import (
-    CustomToolPayload, FunctionToolPayload, PatchOperationPayload, RespondToModel,
-    ToolBinding, ToolInvocation, ToolSpecification,
+    CustomToolPayload, PatchOperationPayload, RespondToModel,
+    ToolBinding, ToolFailureKind, ToolInvocation, ToolSpecification, function_arguments,
 )
 
 
@@ -36,18 +36,6 @@ class ImageToolResult:
         return f"data:{self.mime_type};base64,{self.data}"
 
 
-def function_arguments(invocation: ToolInvocation) -> dict:
-    if not isinstance(invocation.call.payload, FunctionToolPayload):
-        raise RespondToModel("Expected JSON function arguments")
-    try:
-        values = json.loads(invocation.call.payload.arguments)
-    except ValueError as error:
-        raise RespondToModel(f"Invalid JSON arguments: {error}") from error
-    if not isinstance(values, dict):
-        raise RespondToModel("Expected a JSON object")
-    return values
-
-
 def local_environment(invocation: ToolInvocation, environment_id: object) -> TurnEnvironment:
     if environment_id is not None and not isinstance(environment_id, str):
         raise RespondToModel("environment_id must be a string or null")
@@ -56,7 +44,9 @@ def local_environment(invocation: ToolInvocation, environment_id: object) -> Tur
     except (KeyError, EnvironmentUnavailableError) as error:
         raise RespondToModel(str(error)) from error
     if environment.environment.is_remote():
-        raise RespondToModel("The selected environment does not support local file access")
+        raise RespondToModel(
+            "The selected environment does not support local file access", ToolFailureKind.RESTRICTION_UNAVAILABLE,
+        )
     return environment
 
 
@@ -152,6 +142,7 @@ def patch_tool(multi_environment: bool) -> ToolBinding:
             strict_parameters=True,
         ),
         execute=_apply_patch,
+        validates_before_admission=True,
     )
 
 
@@ -168,6 +159,7 @@ def view_image_tool(*, multi_environment: bool, original_detail: bool, unified_i
             parameters=parameters, strict_parameters=True,
         ),
         execute=partial(_view_image, original_detail=original_detail, unified_image_budget=unified_image_budget),
+        validates_before_admission=True,
     )
 
 
@@ -179,7 +171,10 @@ async def _apply_patch(invocation: ToolInvocation) -> dict:
             environment = local_environment(invocation, None)
             workspace_roots = tuple(map(Path, environment.config.workspace_roots or (environment.selection.cwd,)))
         else:
-            values = {"patch": payload.input} if isinstance(payload, CustomToolPayload) else function_arguments(invocation)
+            values = (
+                {"patch": payload.input} if isinstance(payload, CustomToolPayload)
+                else function_arguments(invocation, ("patch", "environment_id"))
+            )
             text = values.get("patch")
             if not isinstance(text, str) or not text:
                 raise RespondToModel("apply_patch requires a nonempty patch string")
@@ -189,9 +184,13 @@ async def _apply_patch(invocation: ToolInvocation) -> dict:
                 raise RespondToModel("Patch and function arguments disagree on the environment ID")
             environment = local_environment(invocation, environment_id if environment_id is not None else patch.environment_id)
             workspace_roots = None
+        cwd = environment.selection.cwd
+        await invocation.admit(environment.selection.environment_id, str(cwd), {
+            "patch": asdict(patch), "workspace_roots": list(map(str, workspace_roots or ())),
+        })
         cancelled = Event()
-        task = create_task(to_thread(
-            apply_patch.apply_patch, patch, Path(environment.selection.cwd),
+        task = get_running_loop().run_in_executor(None, partial(
+            apply_patch.apply_patch, patch, Path(cwd),
             cancelled=cancelled, workspace_roots=workspace_roots,
         ))
         # Once writes begin, wait for their result so the transcript accounts for committed changes.
@@ -203,7 +202,8 @@ async def _apply_patch(invocation: ToolInvocation) -> dict:
                 if task.cancelled():
                     raise
     except (ValueError, OSError) as error:
-        raise RespondToModel(str(error)) from error
+        kind = ToolFailureKind.FAILED if isinstance(error, OSError) else ToolFailureKind.INVALID_ARGUMENTS
+        raise RespondToModel(str(error), kind) from error
 
 
 async def _view_image(
@@ -211,7 +211,7 @@ async def _view_image(
 ) -> ImageToolResult:
     if InputModality.IMAGE not in (invocation.step.model_info.input_modalities or ()):
         raise RespondToModel("The selected model does not support image inputs")
-    values = function_arguments(invocation)
+    values = function_arguments(invocation, ("path", "detail", "environment_id"))
     detail = values.get("detail")
     if detail not in (None, "high", "original"):
         raise RespondToModel("view_image.detail must be high or original")
@@ -222,7 +222,11 @@ async def _view_image(
     original = unified_image_budget or (
         original_detail and detail == "original"
     )
+    image_path = Path(environment.selection.cwd) / path
+    await invocation.admit(environment.selection.environment_id, str(environment.selection.cwd), {
+        "path": str(image_path), "detail": "original" if original else "high",
+    })
     try:
-        return await to_thread(load_image, Path(environment.selection.cwd) / path, original=original)
+        return await to_thread(load_image, image_path, original=original)
     except (OSError, ValueError) as error:
         raise RespondToModel(str(error)) from error

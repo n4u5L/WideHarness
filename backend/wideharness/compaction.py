@@ -53,9 +53,9 @@ def _budget(request: SamplingRequest, client: ModelClientSession, rejected_limit
     if hard is not None and hard <= 0:
         raise ContextBudgetError("the model's context window leaves no input budget")
     soft = model.auto_compact_token_limit
-    if hard is not None:
+    if soft is not None and hard is not None:
         trigger = max(1, hard * 9 // 10)
-        soft = min(soft, trigger) if soft is not None else trigger
+        soft = min(soft, trigger)
     return _Budget(hard, soft, output)
 
 
@@ -117,6 +117,8 @@ async def prepare_request(
         boundary, records = session.sampling_history()
         projected = replace(request, history=_project(records, instructions))
         if budget.soft is None:
+            if budget.hard is not None and (tokens := measure_request(projected, client)) > budget.hard:
+                raise ContextBudgetError(f"estimated model input of {tokens} tokens exceeds the {budget.hard}-token budget")
             return projected
         tokens = measure_request(projected, client)
         if tokens <= budget.soft:

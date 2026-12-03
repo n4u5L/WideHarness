@@ -82,6 +82,7 @@ class _ProcessEntry:
     terminal: TerminalSession
     prepared: PreparedExecCommand
     last_used: float
+    turn_token: asyncio.Event | None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -106,34 +107,40 @@ class UnifiedExecProcessManager:
     ) -> None:
         self._processes: dict[int, _ProcessEntry] = {}
         self._starting: dict[int, asyncio.Task[ExecCommandToolOutput]] = {}
+        self._executing: dict[int, tuple[UnifiedExecProcess, asyncio.Event | None]] = {}
         self._allocate_terminal_id = allocate_terminal_id
         self._max_write_stdin_yield_time_ms = max(
             MIN_EMPTY_YIELD_TIME_MS, max_write_stdin_yield_time_ms
         )
 
     async def exec_command(
-        self, prepared: PreparedExecCommand, *, call_id: str
+        self, prepared: PreparedExecCommand, *, call_id: str,
+        turn_token: asyncio.Event | None = None, check_admission: Callable[[], None] | None = None,
     ) -> ExecCommandToolOutput:
         if prepared.completion_timeout_ms is not None:
             raise ValueError("one-shot commands require exec_command_to_completion")
-        return await self._run_command(prepared, call_id=call_id)
+        return await self._run_command(prepared, call_id, turn_token, check_admission)
 
     async def exec_command_to_completion(
-        self, prepared: PreparedExecCommand, *, call_id: str
+        self, prepared: PreparedExecCommand, *, call_id: str,
+        turn_token: asyncio.Event | None = None, check_admission: Callable[[], None] | None = None,
     ) -> ExecCommandToolOutput:
         if prepared.completion_timeout_ms is None:
             raise ValueError("one-shot commands require a completion timeout")
-        return await self._run_command(prepared, call_id=call_id)
+        return await self._run_command(prepared, call_id, turn_token, check_admission)
 
     async def _run_command(
-        self, prepared: PreparedExecCommand, *, call_id: str
+        self, prepared: PreparedExecCommand, call_id: str,
+        turn_token: asyncio.Event | None, check_admission: Callable[[], None] | None,
     ) -> ExecCommandToolOutput:
         process_id = (
             self._allocate_terminal_id()
             if prepared.completion_timeout_ms is None and self._allocate_terminal_id is not None
             else self._allocate_process_id()
         )
-        task = asyncio.create_task(self._exec_command_inner(prepared, process_id, call_id))
+        task = asyncio.create_task(self._exec_command_inner(
+            prepared, process_id, call_id, turn_token, check_admission,
+        ))
         self._starting[process_id] = task
         try:
             return await task
@@ -152,13 +159,19 @@ class UnifiedExecProcessManager:
                 return process_id
 
     async def _exec_command_inner(
-        self, prepared: PreparedExecCommand, process_id: int, call_id: str
+        self, prepared: PreparedExecCommand, process_id: int, call_id: str,
+        turn_token: asyncio.Event | None, check_admission: Callable[[], None] | None,
     ) -> ExecCommandToolOutput:
         loop = asyncio.get_running_loop()
         start = loop.time()
+        if check_admission is not None:
+            check_admission()
         process = await self.open_session_with_prepared_exec_env(prepared)
+        self._executing[process_id] = process, turn_token
         retained = False
         try:
+            if turn_token is not None and turn_token.is_set():
+                await _close_process(process)
             completion_timeout = prepared.completion_timeout_ms
             if completion_timeout is None:
                 await process.wait_for_early_exit()
@@ -183,14 +196,17 @@ class UnifiedExecProcessManager:
                 _process=process,
             )
             if completion_timeout is None and not process.has_exited:
-                self._processes[process_id] = _ProcessEntry(terminal, prepared, start)
+                self._processes[process_id] = _ProcessEntry(terminal, prepared, start, turn_token)
                 retained = True
 
             timed_out = completion_timeout is not None and not process.has_exited
             exit_code = 124 if timed_out else process.exit_code
         finally:
-            if not retained:
-                await _close_process(process)
+            try:
+                if not retained:
+                    await _close_process(process)
+            finally:
+                del self._executing[process_id]
 
         return _output(
             terminal,
@@ -225,7 +241,19 @@ class UnifiedExecProcessManager:
             raise UnifiedExecError(f"Unknown process id {process_id}")
         return entry.terminal
 
-    async def write_stdin(self, request: WriteStdinRequest) -> ExecCommandToolOutput:
+    def validate_stdin(self, request: WriteStdinRequest) -> None:
+        entry = self._processes.get(request.terminal.process_id)
+        if entry is None or entry.terminal is not request.terminal:
+            raise UnifiedExecError(f"Unknown process id {request.terminal.process_id}")
+        if request.input and not entry.prepared.tty and request.input != _INTERRUPT:
+            raise UnifiedExecError(
+                "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open"
+            )
+
+    async def write_stdin(
+        self, request: WriteStdinRequest, *, turn_token: asyncio.Event | None = None,
+        check_admission: Callable[[], None] | None = None,
+    ) -> ExecCommandToolOutput:
         terminal = request.terminal
         process = terminal._process
         async with process.interaction_lock:
@@ -240,6 +268,10 @@ class UnifiedExecProcessManager:
                 await self._release_process(entry)
                 _check_process_failure(process)
             if request.input:
+                if check_admission is not None:
+                    check_admission()
+                if turn_token is not None:
+                    entry.turn_token = turn_token
                 await self._send_input(request, entry)
 
             if request.input:
@@ -320,6 +352,31 @@ class UnifiedExecProcessManager:
             return False
         await self._release_process(entry)
         return True
+
+    def has_live_actions(self, turn_token: asyncio.Event) -> bool:
+        return any(
+            entry.turn_token is turn_token and not entry.terminal._process.has_exited
+            for entry in self._processes.values()
+        ) or any(
+            token is turn_token and not process.has_exited
+            for process, token in self._executing.values()
+        )
+
+    async def terminate_turn_processes(self, turn_token: asyncio.Event) -> None:
+        entries = tuple(entry for entry in self._processes.values() if entry.turn_token is turn_token)
+        retained = {entry.terminal._process for entry in entries}
+        executing = tuple(
+            process for process, token in self._executing.values()
+            if token is turn_token and process not in retained
+        )
+        results = await asyncio.gather(
+            *(self._release_process(entry) for entry in entries),
+            *(_close_process(process) for process in executing),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def terminate_all_processes(self) -> None:
         starting = tuple(self._starting.values())

@@ -44,7 +44,7 @@ def _write_frame(message: dict[str, Any]) -> None:
 
 async def _run() -> None:
     try:
-        from .termux_backend import TermuxBackend
+        from .termux_backend import TermuxBackend, TurnSubmissionError
 
         backend = TermuxBackend()
     except ModuleNotFoundError as error:
@@ -92,19 +92,12 @@ async def _run() -> None:
             try:
                 match command["operation"]:
                     case "submit_turn":
-                        connection_id = command["connection_id"]
-                        backend.configure_connection(
-                            connection_id=connection_id,
+                        receipt = backend.submit_turn(
+                            thread_id=thread_id, turn_id=command["turn_id"], text=command["text"],
+                            connection_id=command["connection_id"], model_id=command["model_id"],
                             protocol=command["protocol"],
                             api_key=command.get("api_key"),
                             base_url=command.get("base_url"),
-                        )
-                        backend.start_thread(
-                            thread_id=thread_id, connection_id=connection_id,
-                            model_id=command["model_id"], reuse=True,
-                        )
-                        backend.start_turn(
-                            thread_id=thread_id, turn_id=command["turn_id"], text=command["text"],
                             reasoning_level=command.get("reasoning_level"),
                             display=command.get("message"), title=command.get("title", ""),
                             chat_reasoning_level=command.get("chat_reasoning_level"),
@@ -115,8 +108,17 @@ async def _run() -> None:
                             max_output_tokens=command.get("max_output_tokens"),
                             auto_compact_token_limit=command.get("auto_compact_token_limit"),
                         )
+                        await send({"reply_to": request_id, "rows": [receipt]})
+                    case "turn_status":
+                        state = backend.turn_status(thread_id=thread_id, turn_id=command["turn_id"])
+                        await send({"reply_to": request_id, "rows": [state]})
                     case "cancel_turn":
                         backend.cancel_turn(thread_id=thread_id, turn_id=command["turn_id"])
+                    case "resolve_tool_approval":
+                        backend.resolve_tool_approval(
+                            thread_id=thread_id, turn_id=command["turn_id"],
+                            approval_id=command["approval_id"], approved=command["approved"],
+                        )
                     case "queue_turn_input":
                         queued = await backend.queue_turn_input(
                             thread_id=thread_id, turn_id=command["turn_id"], text=command["text"],
@@ -154,6 +156,8 @@ async def _run() -> None:
                         backend.fork_conversation(thread_id, command["fork_id"], command["message_id"])
                     case _:
                         raise ValueError("unknown backend operation")
+            except TurnSubmissionError as error:
+                await send({"reply_to": request_id, "error": str(error), "code": error.code})
             except (TypeError, ValueError, KeyError) as error:
                 await send({"reply_to": request_id, "error": str(error)})
             except sqlite3.Error as error:

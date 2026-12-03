@@ -62,6 +62,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         val connection = connect()
         val events = connection.subscribe(turnId)
         try {
+            var settled: TermuxTurnEvent? = null
             connection.request(turnId, buildJsonObject {
                 put("id", turnId)
                 put("operation", "submit_turn")
@@ -80,8 +81,16 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
                 conversation.workspaceId?.let { put("workspace_id", it) }
                 put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
                 put("text", message.toText().trim())
-            })
+            }) { receipt ->
+                if (receipt.string("event") != null) {
+                    settled = TermuxTurnEvent.decode(receipt.toString())
+                }
+            }
             onSubmitted()
+            settled?.let { terminal ->
+                onEvent(terminal)
+                return
+            }
             for (event in events) {
                 onEvent(event)
                 when (event) {

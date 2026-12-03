@@ -11,7 +11,7 @@ from .environment_selection import TurnEnvironmentSnapshot
 from .model_info import ModelInfo
 from .session import ModelSelection
 from .tool_name import ToolName
-from .tool_types import ToolCall, ToolSpecification
+from .tool_types import ToolCall, ToolFailureKind, ToolSpecification
 from .turn_context import TurnContext
 
 
@@ -55,14 +55,6 @@ class AssistantMessage:
     @property
     def is_final_answer(self) -> bool:
         return self.phase is AssistantPhase.FINAL_ANSWER
-
-
-class ToolFailureKind(Enum):
-    REJECTED = "rejected"
-    NOT_STARTED = "not_started"
-    INTERRUPTED = "interrupted"
-    FAILED = "failed"
-    MISSING = "missing"
 
 
 @dataclass(frozen=True, slots=True)

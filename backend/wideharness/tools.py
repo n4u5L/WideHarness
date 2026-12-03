@@ -59,7 +59,10 @@ def _local_tools(
             ),
             lifetime=ExecCommandLifetime.INTERACTIVE if interactive else ExecCommandLifetime.ONE_SHOT,
         )
-        yield ToolBinding(specification=exec_handler.model_specification(), execute=exec_handler.handle, parallel=True)
+        yield ToolBinding(
+            specification=exec_handler.model_specification(), execute=exec_handler.handle,
+            validates_before_admission=True,
+        )
         if interactive:
             yield write_stdin_tool()
 

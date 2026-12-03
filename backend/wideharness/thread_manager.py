@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
+from .action_admission import ActionGate, ReviewAction
 from .session import AgentControl, ModelSelection, Session
 from .tool_policy import ToolPolicy
 
@@ -17,8 +18,10 @@ if TYPE_CHECKING:
 class ThreadManager:
     """Own live threads and share an agent control within each session."""
 
-    def __init__(self, store: ThreadStore) -> None:
+    def __init__(self, store: ThreadStore, review_action: ReviewAction | None = None) -> None:
         self._store = store
+        self._action_gate = ActionGate()
+        self._review_action = review_action
         self._threads: dict[str, Session] = {}
 
     def __iter__(self) -> Iterator[Session]:
@@ -50,6 +53,8 @@ class ThreadManager:
             tool_policy=tool_policy,
             on_conversation_item=on_conversation_item,
             on_assistant_text=on_assistant_text,
+            action_gate=self._action_gate,
+            review_action=self._review_action,
         )
         if thread.thread_id in self._threads:
             raise ValueError(f"thread {thread.thread_id!r} is already registered")
