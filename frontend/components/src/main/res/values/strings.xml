@@ -699,7 +699,12 @@
     <string name="chat_message_usage_title">Usage</string>
     <string name="chat_message_usage_steps">%1$d steps</string>
     <string name="chat_message_usage_context_short">%1$s ctx</string>
+    <string name="chat_message_usage_context_with_cache">%1$s %2$s</string>
     <string name="chat_message_usage_cached_short">(%1$s cached)</string>
+    <string name="chat_message_usage_cached_unknown">(cache unknown)</string>
+    <string name="chat_message_usage_unknown">—</string>
+    <string name="chat_message_usage_first_text">Time to first text</string>
+    <string name="chat_message_usage_first_text_short">First text %1$s</string>
     <string name="chat_message_usage_context">Context</string>
     <string name="chat_message_usage_step_count">Steps</string>
     <string name="chat_message_usage_input">Input</string>

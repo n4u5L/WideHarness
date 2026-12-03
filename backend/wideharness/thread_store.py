@@ -235,12 +235,13 @@ class ThreadStore:
             raise ValueError("message ID belongs to a different role")
         return row["seq"]
 
-    def _insert_item(self, thread_id: str, message_seq: int, item: ConversationItem) -> None:
+    def _insert_item(self, thread_id: str, message_seq: int, item: ConversationItem) -> int:
         kind, data = encode_item(item)
-        self._db.execute(
+        cursor = self._db.execute(
             "INSERT INTO items (thread_id, message_seq, kind, data, created_at) VALUES (?, ?, ?, ?, ?)",
             (thread_id, message_seq, kind, _json(data), _timestamp()),
         )
+        return cursor.lastrowid
 
     def begin_turn(
         self, thread_id: str, turn_id: str, *, context: dict[str, Any], user_input: UserMessage,
@@ -298,10 +299,12 @@ class ThreadStore:
 
     def append(
         self, thread_id: str, turn_id: str, items: Iterable[ConversationItem], *, assistant_id: str | None = None,
-    ) -> None:
+    ) -> list[int | None]:
+        sequences: list[int | None] = []
         with self._db:
             for item in items:
                 if isinstance(item, UserMessage):
+                    sequences.append(None)
                     if item.message_id is not None:
                         pending = self._db.execute(
                             "DELETE FROM pending_inputs WHERE thread_id = ? AND turn_id = ? AND message_id = ? RETURNING display",
@@ -313,12 +316,13 @@ class ThreadStore:
                         self._insert_user_message(thread_id, turn_id, item, None)
                     continue
                 message_seq = self._ensure_message(thread_id, assistant_id or turn_id, turn_id, "assistant")
-                self._insert_item(thread_id, message_seq, item)
+                sequences.append(self._insert_item(thread_id, message_seq, item))
                 if isinstance(item, AssistantMessage) and item.text:
                     self._db.execute(
                         """UPDATE messages SET search_text = CASE WHEN search_text = '' THEN ?
                            ELSE search_text || char(10) || ? END WHERE seq = ?""", (item.text, item.text, message_seq),
                     )
+        return sequences
 
     def record_sampling_step(self, thread_id: str, turn_id: str, context: dict[str, Any]) -> None:
         with self._db:
@@ -416,12 +420,13 @@ class ThreadStore:
                 message["display"] = json.loads(row["display"])
             yield message
 
-    def display_items(self, message_seq: int) -> Iterator[ConversationItem]:
-        for kind, data in self._db.execute(
-            """SELECT kind, data FROM items WHERE message_seq = ?
-               AND kind IN ('user', 'assistant', 'tool_call', 'tool_output') ORDER BY seq""", (message_seq,),
+    def display_items(self, message_seq: int, *, display_saved: bool = False) -> Iterator[tuple[int, ConversationItem]]:
+        for seq, kind, data in self._db.execute(
+            """SELECT seq, kind, data FROM items WHERE message_seq = ? AND
+               (kind = 'response_end' OR (NOT ? AND kind IN ('user', 'assistant', 'tool_call', 'tool_output')))
+               ORDER BY seq""", (message_seq, display_saved),
         ):
-            yield decode_item(kind, json.loads(data))
+            yield seq, decode_item(kind, json.loads(data))
 
     def save_message(
         self, thread_id: str, display: dict[str, Any], text: str, *, title: str = "", workspace_id: str | None = None,

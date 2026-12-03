@@ -110,6 +110,9 @@ class ModelResponseEnd:
     status: ResponseStatus = ResponseStatus.UNKNOWN
     end_turn: bool | None = None
     usage: SamplingUsage | None = None
+    first_text_ns: int | None = None
+    output_window_ns: int | None = None
+    has_text: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,13 +169,16 @@ class Completed:
     end_turn: bool | None = None
     continuation_state: object | None = field(default=None, repr=False)
     usage: SamplingUsage | None = None
+    first_text_ns: int | None = None
+    output_window_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SamplingUsage:
-    input_tokens: int
-    output_tokens: int
+    input_tokens: int | None
+    output_tokens: int | None
     total_tokens: int | None = None
+    cached_tokens: int | None = None
 
 
 SamplingEvent = AssistantTextDelta | OutputItemDone | Completed

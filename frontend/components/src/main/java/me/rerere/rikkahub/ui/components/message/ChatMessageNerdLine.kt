@@ -45,18 +45,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
-import kotlinx.datetime.toJavaLocalDateTime
+import me.rerere.ai.core.GenerationStats
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Layers01
-import me.rerere.hugeicons.stroke.Repeat
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.utils.formatNumber
 import me.rerere.rikkahub.utils.toFixed
 import java.text.NumberFormat
-import java.time.Duration
+import java.util.Locale
 
 /**
  * 显示消息的技术统计信息（如 token 使用量），点击查看详情
@@ -72,10 +73,21 @@ fun ChatMessageNerdLine(
     color: Color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f),
 ) {
     val settings = LocalDisplaySettings.current
-    val usage = message.usage
-    if (!settings.showTokenUsage || usage == null) return
+    if (!settings.showTokenUsage || message.role != MessageRole.ASSISTANT || message.isNoticeOnly) return
+    if (message.generationStats == null && message.lastUsage == null && message.usage == null) return
 
-    val stats = remember(message) { message.nerdStats(usage) }
+    val stats = remember(message.generationStats, message.usage, message.lastUsage, message.stepCount) {
+        message.generationStats ?: GenerationStats(
+            steps = message.stepCount ?: 1,
+            last = (message.lastUsage ?: message.usage?.takeIf { (message.stepCount ?: 1) == 1 })?.legacyCounts(),
+            total = message.usage?.legacyCounts(),
+        )
+    }
+    val hasText = remember(message.parts) { message.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() } }
+    val tps = stats.outputWindowNs?.takeIf { it > 0 }?.let { window -> stats.total?.output?.let { it * 1e9 / window } }
+    val unknown = stringResource(R.string.chat_message_usage_unknown)
+    val speed = tps?.let { "${it.fixedOne()} tok/s" } ?: "— tok/s"
+    val firstText = stats.firstTextNs?.let { "${(it / 1e9).fixedOne()} s" } ?: unknown
     // 消息里的模型快照不带上下文窗口，只能从设置里按 ID 找；模型被删了就不显示窗口大小
     val contextLength = contextWindowTokens?.takeIf { it > 0 }
     val tooltipState = rememberTooltipState(isPersistent = true)
@@ -87,7 +99,7 @@ fun ChatMessageNerdLine(
             RichTooltip(
                 title = { Text(stringResource(R.string.chat_message_usage_title)) },
             ) {
-                UsageDetails(stats, contextLength)
+                UsageDetails(stats, contextLength, speed, firstText.takeIf { hasText }, unknown)
             }
         },
         state = tooltipState,
@@ -104,28 +116,25 @@ fun ChatMessageNerdLine(
                         .clickable { scope.launch { tooltipState.show() } }
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                 ) {
-                    if (stats.steps > 1) {
-                        StatsItem(
-                            icon = { StatsIcon(HugeIcons.Repeat, stringResource(R.string.chat_message_usage_step_count)) },
-                            content = { Text(text = stringResource(R.string.chat_message_usage_steps, stats.steps)) }
-                        )
-                    }
-                    if (stats.tps != null) {
-                        StatsItem(
-                            icon = { StatsIcon(HugeIcons.Zap, stringResource(R.string.chat_message_usage_speed)) },
-                            content = { Text(text = "${stats.tps.toFixed(1)} tok/s") }
-                        )
-                    }
+                    StatsItem(
+                        icon = { StatsIcon(HugeIcons.Zap, stringResource(R.string.chat_message_usage_speed)) },
+                        content = { Text(text = speed) },
+                    )
                     StatsItem(
                         icon = { StatsIcon(HugeIcons.Layers01, stringResource(R.string.chat_message_usage_context)) },
                         content = {
-                            Text(text = stringResource(R.string.chat_message_usage_context_short, stats.contextTokens.formatNumber()))
-                            val cached = stats.lastUsage.cachedTokens
-                            if (cached > 0) {
-                                Text(text = stringResource(R.string.chat_message_usage_cached_short, cached.formatNumber()))
+                            val context = stats.last?.context?.asTokenK() ?: unknown
+                            val label = stringResource(R.string.chat_message_usage_context_short, context)
+                            val cached = stats.last?.cached
+                            val cacheLabel = when {
+                                cached == null -> stringResource(R.string.chat_message_usage_cached_unknown)
+                                cached > 0 -> stringResource(R.string.chat_message_usage_cached_short, cached.asTokenK())
+                                else -> null
                             }
-                        }
+                            Text(text = cacheLabel?.let { stringResource(R.string.chat_message_usage_context_with_cache, label, it) } ?: label)
+                        },
                     )
+                    if (hasText) Text(text = stringResource(R.string.chat_message_usage_first_text_short, firstText))
                 }
             }
         }
@@ -133,52 +142,65 @@ fun ChatMessageNerdLine(
 }
 
 @Composable
-private fun UsageDetails(stats: NerdStats, contextLength: Int?) {
+private fun UsageDetails(stats: GenerationStats, contextLength: Int?, speed: String, firstText: String?, unknown: String) {
     Column(
         verticalArrangement = Arrangement.spacedBy(2.dp),
         modifier = Modifier.padding(vertical = 4.dp),
     ) {
         val total = stats.total
-        ContextUsageBar(
-            lastUsage = stats.lastUsage,
-            contextLength = contextLength,
-            modifier = Modifier.padding(bottom = 8.dp),
-        )
+        val last = stats.last
+        if (last?.input != null && last.output != null) {
+            ContextUsageBar(last, last.input, last.output, contextLength, modifier = Modifier.padding(bottom = 8.dp))
+        } else {
+            UsageDetailRow(stringResource(R.string.chat_message_usage_context), unknown)
+            last?.input?.let { UsageDetailRow(stringResource(R.string.chat_message_usage_input), it.exact()) }
+            last?.output?.let { UsageDetailRow(stringResource(R.string.chat_message_usage_output), it.exact()) }
+        }
+        if (last?.context == null || last.cached == null) {
+            UsageDetailRow(stringResource(R.string.chat_message_usage_cached), last?.cached?.exact() ?: unknown)
+        }
         if (stats.steps > 1) {
             UsageDetailRow(stringResource(R.string.chat_message_usage_step_count), stats.steps.toString())
-            UsageDetailRow(stringResource(R.string.chat_message_usage_total_input), total.promptTokens.exact())
-            if (total.cachedTokens > 0) UsageDetailRow(stringResource(R.string.chat_message_usage_total_cached), total.cachedTokens.exact())
-            UsageDetailRow(stringResource(R.string.chat_message_usage_total_output), total.completionTokens.exact())
+            UsageDetailRow(stringResource(R.string.chat_message_usage_total_input), total?.input?.exact() ?: unknown)
+            if (total?.cached != 0L) {
+                UsageDetailRow(stringResource(R.string.chat_message_usage_total_cached), total?.cached?.exact() ?: unknown)
+            }
+            UsageDetailRow(stringResource(R.string.chat_message_usage_total_output), total?.output?.exact() ?: unknown)
         }
-        if (stats.tps != null) UsageDetailRow(stringResource(R.string.chat_message_usage_speed), "${stats.tps.toFixed(1)} tok/s")
-        if (stats.durationMillis != null) UsageDetailRow(stringResource(R.string.chat_message_usage_duration), "${(stats.durationMillis / 1000f).toFixed(1)}s")
+        UsageDetailRow(stringResource(R.string.chat_message_usage_speed), speed)
+        if (firstText != null) UsageDetailRow(stringResource(R.string.chat_message_usage_first_text), firstText)
+        stats.outputWindowNs?.let { window ->
+            UsageDetailRow(stringResource(R.string.chat_message_usage_duration), "${(window / 1e9).fixedOne()} s")
+        }
     }
 }
 
-private data class UsageSegment(val label: String, val tokens: Int, val color: Color)
+private data class UsageSegment(val label: String, val tokens: Long, val color: Color)
 
 /**
  * 最后一次请求的上下文占用：缓存命中、未命中的输入、输出依次排开，剩下的是窗口里的空余
  */
 @Composable
 private fun ContextUsageBar(
-    lastUsage: TokenUsage,
+    lastUsage: GenerationStats.Counts,
+    input: Long,
+    output: Long,
     contextLength: Int?,
     modifier: Modifier = Modifier,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val segments = listOf(
-        UsageSegment(stringResource(R.string.chat_message_usage_cached), lastUsage.cachedTokens, colorScheme.primary),
+        UsageSegment(stringResource(R.string.chat_message_usage_cached), lastUsage.cached ?: 0, colorScheme.primary),
         UsageSegment(
             stringResource(R.string.chat_message_usage_input),
-            (lastUsage.promptTokens - lastUsage.cachedTokens).coerceAtLeast(0),
+            input - (lastUsage.cached ?: 0),
             colorScheme.primary.copy(alpha = 0.45f),
         ),
-        UsageSegment(stringResource(R.string.chat_message_usage_output), lastUsage.completionTokens, colorScheme.tertiary),
+        UsageSegment(stringResource(R.string.chat_message_usage_output), output, colorScheme.tertiary),
     ).filter { it.tokens > 0 }
-    val contextTokens = lastUsage.promptTokens + lastUsage.completionTokens
+    val contextTokens = input + output
     // 窗口未知或已经超出时，占用本身铺满整条
-    val capacity = maxOf(contextLength ?: 0, contextTokens, 1)
+    val capacity = maxOf(contextLength?.toLong() ?: 0, contextTokens, 1)
     val hasFreeSpace = capacity > contextTokens
     val trackColor = colorScheme.surfaceContainerHighest
 
@@ -195,7 +217,7 @@ private fun ContextUsageBar(
             if (contextLength != null) {
                 val fraction = contextTokens.toFloat() / contextLength
                 Text(
-                    text = "${contextTokens.formatNumber()} / ${contextLength.formatNumber()} · ${(fraction * 100).toFixed(0)}%",
+                    text = "${contextTokens.asTokenK()} / ${contextLength.formatNumber()} · ${(fraction * 100).toFixed(0)}%",
                     color = if (fraction >= 0.9f) colorScheme.error else Color.Unspecified,
                 )
             } else {
@@ -293,32 +315,16 @@ fun StatsItem(
     }
 }
 
-private data class NerdStats(
-    val total: TokenUsage,
-    val lastUsage: TokenUsage,
-    val steps: Int,
-    val contextTokens: Int,
-    val durationMillis: Long?,
-    val tps: Float?,
+private fun TokenUsage.legacyCounts() = GenerationStats.Counts(
+    input = promptTokens.toLong(), output = completionTokens.toLong(),
+    cached = cachedTokens.toLong().takeIf { it in 1..promptTokens.toLong() },
 )
 
-private fun UIMessage.nerdStats(usage: TokenUsage): NerdStats {
-    val last = lastRequestUsage() ?: usage
-    // 旧消息没有记录生成耗时，退回用创建到完成的总时长估算
-    val durationMillis = finishedAt?.let { finishedAt ->
-        generationTimeMs ?: Duration.between(
-            createdAt.toJavaLocalDateTime(),
-            finishedAt.toJavaLocalDateTime()
-        ).toMillis()
-    }?.takeIf { it > 0 }
-    return NerdStats(
-        total = usage,
-        lastUsage = last,
-        steps = stepCount ?: 1,
-        contextTokens = last.promptTokens + last.completionTokens,
-        durationMillis = durationMillis,
-        tps = durationMillis?.let { usage.completionTokens.toFloat() / it * 1000 },
-    )
+private fun Long.asTokenK(): String {
+    val tenths = this / 100 + if (this % 100 >= 50) 1 else 0
+    return "${tenths / 10}.${tenths % 10}K"
 }
 
-private fun Int.exact(): String = NumberFormat.getIntegerInstance().format(this)
+private fun Double.fixedOne(): String = String.format(Locale.ROOT, "%.1f", this)
+
+private fun Long.exact(): String = NumberFormat.getIntegerInstance().format(this)

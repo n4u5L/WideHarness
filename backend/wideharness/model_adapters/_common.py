@@ -34,7 +34,7 @@ from ..tool_types import (
     ToolSearchPayload, ToolSpecification,
 )
 from ._sse import (
-    JsonObject, ModelAPIError, NativeEvent, NativeResponse, api_error, load_json, request_json,
+    JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error, load_json, request_json,
     stream_events, stream_sse,
 )
 
@@ -89,20 +89,31 @@ def array(value: object, description: str) -> list:
 
 def usage_counts(
     data: object, input_key: str, output_key: str, total_key: str = "total_tokens",
+    *, cached: object = None,
 ) -> SamplingUsage | None:
     if not isinstance(data, dict):
         return None
-    input_tokens = data.get(input_key)
-    output_tokens = data.get(output_key)
-    total_tokens = data.get(total_key)
-    if type(input_tokens) is not int or input_tokens < 0:
-        return None
-    if type(output_tokens) is not int or output_tokens < 0:
+    input_tokens = token_count(data.get(input_key))
+    output_tokens = token_count(data.get(output_key))
+    total_tokens = token_count(data.get(total_key))
+    cached_tokens = token_count(cached)
+    if input_tokens is not None and cached_tokens is not None and cached_tokens > input_tokens:
+        cached_tokens = None
+    if input_tokens is None and output_tokens is None and total_tokens is None and cached_tokens is None:
         return None
     return SamplingUsage(
         input_tokens=input_tokens, output_tokens=output_tokens,
-        total_tokens=total_tokens if type(total_tokens) is int and total_tokens >= 0 else None,
+        total_tokens=total_tokens, cached_tokens=cached_tokens,
     )
+
+
+def token_count(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+
+def usage_detail(data: object, key: str, field: str) -> object:
+    details = data.get(key) if isinstance(data, dict) else None
+    return details.get(field) if isinstance(details, dict) else None
 
 
 def wire_name(name: ToolName) -> str:
@@ -390,6 +401,7 @@ class ModelAdapter(ABC):
     @abstractmethod
     def decode(
         self, request: SamplingRequest, tools: WireTools, events: AsyncIterator[JsonObject | None],
+        timing: StreamTiming | None = None,
     ) -> AsyncGenerator[SamplingEvent, None]: ...
 
     def request_headers(self) -> dict[str, str]:
@@ -462,12 +474,13 @@ class ModelAdapter(ABC):
         path = self.request_path(request)
         tools = WireTools(request.tools)
         payload = self.request_body(request, tools)
+        timing = StreamTiming(covered=self.base_url == self.default_base_url)
         async with self._client() as client:
             events = stream_sse(
                 client, self.base_url + path, self.request_headers(), payload, params=self.native_stream_query,
-                require_framed_eof=self.native_framed_eof,
+                require_framed_eof=self.native_framed_eof, timing=timing,
             )
-            async with aclosing(events), aclosing(self.decode(request, tools, events)) as decoded:
+            async with aclosing(events), aclosing(self.decode(request, tools, events, timing)) as decoded:
                 async for event in decoded:
                     yield event
                     if isinstance(event, Completed):

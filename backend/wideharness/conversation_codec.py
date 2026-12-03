@@ -90,6 +90,8 @@ def encode_item(item: ConversationItem) -> tuple[str, dict[str, Any]]:
                 "model_selection": asdict(item.model_selection), "status": item.status.value,
                 "end_turn": item.end_turn, "usage": asdict(item.usage) if item.usage else None,
                 "continuation_state": _encode_state(item.continuation_state),
+                "first_text_ns": item.first_text_ns, "output_window_ns": item.output_window_ns,
+                "has_text": item.has_text,
             }
         case ToolCall() | ToolOutput():
             fields = {
@@ -123,7 +125,7 @@ def decode_item(kind: str, data: dict[str, Any]) -> ConversationItem:
             return ModelResponseEnd(**{
                 **data, "model_selection": ModelSelection(**data["model_selection"]),
                 "status": ResponseStatus(data["status"]),
-                "usage": SamplingUsage(**data["usage"]) if data["usage"] is not None else None,
+                "usage": SamplingUsage(**data["usage"]) if data.get("usage") is not None else None,
                 "continuation_state": _decode_state(data["continuation_state"]),
             })
         case "tool_call" | "tool_output":

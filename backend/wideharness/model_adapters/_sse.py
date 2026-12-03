@@ -5,11 +5,40 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
+from time import monotonic_ns
 from typing import Any, Never
 
 import httpx
 
 JsonObject = dict[str, Any]
+
+
+@dataclass(slots=True)
+class StreamTiming:
+    sent_ns: int | None = None
+    received_ns: int | None = None
+    first_output_ns: int | None = None
+    last_output_ns: int | None = None
+    first_text_ns: int | None = None
+    covered: bool = True
+
+    def output(self) -> None:
+        if self.first_output_ns is None:
+            self.first_output_ns = self.received_ns
+        self.last_output_ns = self.received_ns
+
+    def text(self, received_ns: int | None) -> None:
+        if received_ns is not None and (self.first_text_ns is None or received_ns < self.first_text_ns):
+            self.first_text_ns = received_ns
+
+    def first_text_delay(self) -> int | None:
+        if self.sent_ns is not None and self.first_text_ns is not None:
+            return self.first_text_ns - self.sent_ns
+        return None
+
+    def output_window(self, matched: bool) -> int | None:
+        start, end = self.first_output_ns, self.last_output_ns
+        return end - start if matched and self.covered and start is not None and end is not None and end > start else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,14 +162,15 @@ def _request_id(response: httpx.Response) -> str | None:
 @asynccontextmanager
 async def _open_response(
     client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str],
-    payload: JsonObject | None, params: JsonObject | None, *, accept: str,
+    payload: JsonObject | None, params: JsonObject | None, *, accept: str, timing: StreamTiming | None = None,
 ) -> AsyncIterator[httpx.Response]:
     response = None
     try:
-        async with client.stream(
-            method, url, headers={"Accept": accept, **headers},
-            json=payload, params=params, follow_redirects=False,
-        ) as response:
+        request = client.build_request(method, url, headers={"Accept": accept, **headers}, json=payload, params=params)
+        if timing is not None:
+            timing.sent_ns = monotonic_ns()
+        response = await client.send(request, stream=True, follow_redirects=False)
+        try:
             if not response.is_success:
                 try:
                     body = await _error_body(response)
@@ -148,6 +178,8 @@ async def _open_response(
                     body = {}
                 raise api_error(body, status=response.status_code, request_id=_request_id(response))
             yield response
+        finally:
+            await response.aclose()
     except (httpx.TransportError, httpx.DecodingError) as error:
         before_send = response is None and isinstance(
             error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout),
@@ -176,12 +208,14 @@ async def request_json(
 _LINE_BREAK = re.compile(rb"[\r\n]")
 
 
-async def _sse_lines(response: httpx.Response) -> AsyncGenerator[bytes, None]:
+async def _sse_lines(response: httpx.Response, timing: StreamTiming | None) -> AsyncGenerator[bytes, None]:
     tail = bytearray()
     skip_lf = False
     async for chunk in response.aiter_bytes():
         if not chunk:
             continue
+        if timing is not None:
+            timing.received_ns = monotonic_ns()
         start = int(skip_lf and chunk.startswith(b"\n"))
         skip_lf = False
         for match in _LINE_BREAK.finditer(chunk, start):
@@ -208,8 +242,9 @@ async def _sse_lines(response: httpx.Response) -> AsyncGenerator[bytes, None]:
 async def stream_events(
     client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str],
     payload: JsonObject | None = None, params: JsonObject | None = None, *, require_framed_eof: bool = False,
+    timing: StreamTiming | None = None,
 ) -> AsyncGenerator[NativeEvent, None]:
-    async with _open_response(client, method, url, headers, payload, params, accept="text/event-stream") as response:
+    async with _open_response(client, method, url, headers, payload, params, accept="text/event-stream", timing=timing) as response:
         request_id = _request_id(response)
         try:
             mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -219,7 +254,7 @@ async def stream_events(
             name = ""
             event_id = None
             first_line = True
-            async with aclosing(_sse_lines(response)) as lines:
+            async with aclosing(_sse_lines(response, timing)) as lines:
                 async for raw in lines:
                     line = raw.decode("utf-8-sig" if first_line else "utf-8")
                     first_line = False
@@ -255,9 +290,10 @@ async def stream_events(
 async def stream_sse(
     client: httpx.AsyncClient, url: str, headers: dict[str, str], payload: JsonObject,
     *, params: JsonObject | None = None, require_framed_eof: bool = False,
+    timing: StreamTiming | None = None,
 ) -> AsyncGenerator[JsonObject | None, None]:
     async with aclosing(stream_events(
-        client, "POST", url, headers, payload, params, require_framed_eof=require_framed_eof,
+        client, "POST", url, headers, payload, params, require_framed_eof=require_framed_eof, timing=timing,
     )) as events:
         async for frame in events:
             event = frame.data

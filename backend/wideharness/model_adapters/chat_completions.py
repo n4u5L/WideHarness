@@ -15,9 +15,9 @@ from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
     history_groups, json_text, resource_segment, result_data, result_image,
-    usage_counts, user_text, wire_name,
+    usage_counts, usage_detail, user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, api_error
+from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
 
 
 _THINKING_TYPE_HOSTS = frozenset({
@@ -236,7 +236,9 @@ class ChatCompletionsAdapter(ModelAdapter):
 
     async def decode(
         self, request: SamplingRequest, tools: WireTools, events: AsyncIterator[JsonObject | None],
+        timing: StreamTiming | None = None,
     ) -> AsyncGenerator[SamplingEvent, None]:
+        timing = timing if timing is not None else StreamTiming()
         message_id = uuid4().hex
         text: list[str] = []
         refusal: list[str] = []
@@ -245,6 +247,7 @@ class ChatCompletionsAdapter(ModelAdapter):
         calls: dict[int, _Call] = {}
         finish_reason = None
         usage = None
+        matched = False
         received_done = False
         async for event in events:
             if event is None:
@@ -252,15 +255,33 @@ class ChatCompletionsAdapter(ModelAdapter):
                 break
             if event.get("error") is not None or event.get("type") == "error":
                 raise api_error(event)
-            if (counts := usage_counts(event.get("usage"), "prompt_tokens", "completion_tokens")) is not None:
-                usage = counts
-            for choice in array(event.get("choices", []), "Chat Completions choices"):
+            choices = array(event.get("choices", []), "Chat Completions choices")
+            raw_usage = event.get("usage")
+            final_usage = finish_reason is not None and not choices and raw_usage is not None
+            inline_final_usage = self.base_url != self.default_base_url and raw_usage is not None and any(
+                isinstance(choice, dict) and choice.get("index", 0) == 0 and choice.get("finish_reason") is not None
+                for choice in choices
+            )
+            if final_usage or inline_final_usage:
+                usage = usage_counts(raw_usage, "prompt_tokens", "completion_tokens", cached=usage_detail(
+                    raw_usage, "prompt_tokens_details", "cached_tokens",
+                ))
+                details = raw_usage.get("completion_tokens_details") if isinstance(raw_usage, dict) else None
+                matched = final_usage and usage is not None and bool(usage.output_tokens) and isinstance(details, dict) and all(
+                    type(details.get(key, 0)) is int and details.get(key, 0) == 0 for key in (
+                        "reasoning_tokens", "audio_tokens", "rejected_prediction_tokens",
+                    )
+                )
+            for choice in choices:
                 choice = as_object(choice, "Chat Completions choice")
                 if choice.get("index", 0) != 0:
+                    timing.covered = False
                     continue
                 if finish_reason is not None:
                     raise ModelAPIError("Chat Completions delivered a choice after it finished")
                 delta = as_object(choice.get("delta", {}), "Chat Completions choice delta")
+                if any(value for key, value in delta.items() if key not in ("role", "content", "refusal", "tool_calls")):
+                    timing.covered = False
                 for key, fragments in (("content", text), ("refusal", refusal)):
                     fragment = delta.get(key)
                     if fragment is not None:
@@ -268,6 +289,9 @@ class ChatCompletionsAdapter(ModelAdapter):
                             raise ModelAPIError(f"invalid Chat Completions {key} delta")
                         fragments.append(fragment)
                         if fragment:
+                            timing.output()
+                            if timing.first_text_ns is None and fragment.strip():
+                                timing.text(timing.received_ns)
                             yield AssistantTextDelta(message_id, fragment)
                 if replay_reasoning and isinstance(thought := delta.get("reasoning_content"), str) and thought:
                     reasoning.append(thought)
@@ -278,10 +302,15 @@ class ChatCompletionsAdapter(ModelAdapter):
                     index = raw.get("index")
                     if type(index) is not int or index < 0:
                         raise ModelAPIError("invalid Chat Completions tool index")
+                    function = raw.get("function")
+                    if isinstance(function, dict) and (function.get("name") or function.get("arguments")):
+                        timing.output()
                     calls.setdefault(index, _Call()).add(raw)
                 finish_reason = choice.get("finish_reason")
                 if finish_reason is None:
                     continue
+                if timing.first_output_ns is not None:
+                    timing.output()
                 if text or refusal or reasoning:
                     native: JsonObject = {}
                     if text:
@@ -313,4 +342,7 @@ class ChatCompletionsAdapter(ModelAdapter):
                 elif calls:
                     raise ModelAPIError("Chat Completions stopped with unfinished tool calls")
         if received_done and finish_reason is not None:
-            yield Completed(end_turn=finish_reason != "tool_calls", usage=usage)
+            yield Completed(
+                end_turn=finish_reason != "tool_calls", usage=usage, first_text_ns=timing.first_text_delay(),
+                output_window_ns=timing.output_window(matched),
+            )

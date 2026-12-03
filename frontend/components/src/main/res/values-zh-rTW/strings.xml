@@ -688,8 +688,12 @@
     <string name="chat_page_voice_waiting">正在等待回覆，之後將恢復聆聽</string>
     <string name="chat_message_usage_title">用量</string>
     <string name="chat_message_usage_steps">%1$d 個步驟</string>
-    <string name="chat_message_usage_context_short">%1$s 上下文</string>
+    <string name="chat_message_usage_context_short">%1$s上下文</string>
+    <string name="chat_message_usage_context_with_cache">%1$s%2$s</string>
     <string name="chat_message_usage_cached_short">（%1$s 已快取）</string>
+    <string name="chat_message_usage_cached_unknown">（快取未知）</string>
+    <string name="chat_message_usage_first_text">首字耗時</string>
+    <string name="chat_message_usage_first_text_short">首字 %1$s</string>
     <string name="chat_message_usage_context">上下文</string>
     <string name="chat_message_usage_step_count">步數</string>
     <string name="chat_message_usage_input">輸入</string>

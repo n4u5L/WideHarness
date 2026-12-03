@@ -12,6 +12,7 @@ import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.GenerationStats
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.provider.Model
 import kotlin.time.Clock
@@ -42,6 +43,8 @@ data class UIMessage(
     // 请求期间生成的内部消息；该标记仅在内存中使用
     @Transient
     val isSynthetic: Boolean = false,
+    @Transient
+    val generationStats: GenerationStats? = null,
 ) {
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->

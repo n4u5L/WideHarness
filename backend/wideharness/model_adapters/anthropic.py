@@ -7,21 +7,21 @@ from uuid import uuid4
 
 from ..model_client import (
     AssistantMessage, AssistantTextDelta, Completed, ModelResponseEnd, SamplingEvent, SamplingRequest,
-    SamplingUsage,
 )
 from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, as_object, historic_arguments, history_groups,
-    json_text, result_data, result_image, usage_counts, user_text, wire_name,
+    json_text, result_data, result_image, token_count, usage_counts, user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, NativeResponse, api_error, load_json
+from ._sse import JsonObject, ModelAPIError, NativeResponse, StreamTiming, api_error, load_json
 
 
 @dataclass(slots=True)
 class _Block:
     data: JsonObject
     fragments: dict[str, list[str]] = field(default_factory=dict)
+    first_text_ns: int | None = None
 
     def add(self, delta: JsonObject) -> str | None:
         kind = delta.get("type")
@@ -172,13 +172,16 @@ class AnthropicMessagesAdapter(ModelAdapter):
 
     async def decode(
         self, request: SamplingRequest, tools: WireTools, events: AsyncIterator[JsonObject | None],
+        timing: StreamTiming | None = None,
     ) -> AsyncGenerator[SamplingEvent, None]:
+        timing = timing if timing is not None else StreamTiming()
         active: dict[int, _Block] = {}
-        finished: dict[int, JsonObject] = {}
+        finished: dict[int, _Block] = {}
         next_index = 0
         message_id = None
         stop_reason = None
         usage: JsonObject = {}
+        final_output_usage = False
         async for event in events:
             if event is None:
                 raise ModelAPIError("unexpected [DONE] sentinel in Messages stream")
@@ -189,6 +192,8 @@ class AnthropicMessagesAdapter(ModelAdapter):
                 if message_id is not None:
                     raise ModelAPIError("Messages delivered multiple message_start events")
                 message = as_object(event.get("message"), "Messages message_start")
+                if message.get("content"):
+                    timing.covered = False
                 message_id = uuid4().hex
                 usage.update(as_object(message.get("usage") or {}, "Messages usage"))
             elif kind in ("content_block_start", "content_block_delta", "content_block_stop"):
@@ -199,20 +204,43 @@ class AnthropicMessagesAdapter(ModelAdapter):
                     if index in active or index in finished:
                         raise ModelAPIError("duplicate Messages block start")
                     raw = as_object(event.get("content_block"), "Messages content block")
-                    active[index] = _Block(dict(raw))
-                    if index == next_index and (text := active[index].visible_text()):
+                    block = active[index] = _Block(dict(raw))
+                    text = block.visible_text()
+                    if text or (raw.get("type") == "tool_use" and raw.get("name")):
+                        timing.output()
+                    if raw.get("type") not in ("text", "tool_use") or raw.get("citations"):
+                        timing.covered = False
+                    if text.strip():
+                        block.first_text_ns = timing.received_ns
+                    if index == next_index and text:
                         yield AssistantTextDelta(message_id, text)
                 elif index not in active:
                     raise ModelAPIError("Messages block delta or stop without a start")
                 elif kind == "content_block_delta":
-                    fragment = active[index].add(as_object(event.get("delta"), "Messages block delta"))
+                    block = active[index]
+                    delta = as_object(event.get("delta"), "Messages block delta")
+                    fragment = block.add(delta)
+                    if delta.get("type") == "text_delta" and block.data.get("type") == "text":
+                        if fragment:
+                            timing.output()
+                    elif delta.get("type") == "input_json_delta" and block.data.get("type") == "tool_use":
+                        if delta.get("partial_json"):
+                            timing.output()
+                    else:
+                        timing.covered = False
+                    if block.first_text_ns is None and fragment and fragment.strip():
+                        block.first_text_ns = timing.received_ns
                     if index == next_index and fragment:
                         yield AssistantTextDelta(message_id, fragment)
                 else:
-                    finished[index] = active.pop(index).finish()
+                    block = active.pop(index)
+                    block.finish()
+                    finished[index] = block
                     previous_index = next_index
                     while next_index in finished:
-                        block = finished.pop(next_index)
+                        completed_block = finished.pop(next_index)
+                        block = completed_block.data
+                        timing.text(completed_block.first_text_ns)
                         next_index += 1
                         match block.get("type"):
                             case "text":
@@ -232,25 +260,31 @@ class AnthropicMessagesAdapter(ModelAdapter):
                             yield AssistantTextDelta(message_id, text)
             elif kind == "message_delta":
                 delta = as_object(event.get("delta"), "Messages delta")
+                if stop_reason is None and delta.get("stop_reason") and timing.first_output_ns is not None:
+                    timing.output()
                 stop_reason = delta.get("stop_reason") or stop_reason
-                usage.update(as_object(event.get("usage") or {}, "Messages usage"))
+                update = as_object(event.get("usage") or {}, "Messages usage")
+                final_output_usage |= "output_tokens" in update
+                usage.update(update)
             elif kind == "message_stop":
                 if message_id is None or active or finished or stop_reason is None:
                     raise ModelAPIError("Messages stopped before its blocks or stop reason were complete")
                 if stop_reason not in ("end_turn", "tool_use", "stop_sequence", "refusal", "pause_turn"):
                     raise ModelAPIError(f"Messages stopped with {stop_reason}")
-                counts = usage_counts(usage, "input_tokens", "output_tokens")
-                if counts is not None:
-                    cached = sum(
-                        usage[key] for key in ("cache_creation_input_tokens", "cache_read_input_tokens")
-                        if type(usage.get(key)) is int and usage[key] > 0
-                    )
-                    counts = SamplingUsage(
-                        input_tokens=counts.input_tokens + cached, output_tokens=counts.output_tokens,
-                        total_tokens=counts.input_tokens + cached + counts.output_tokens,
-                    )
+                uncached = token_count(usage.get("input_tokens"))
+                written = token_count(usage.get("cache_creation_input_tokens", 0))
+                read = token_count(usage.get("cache_read_input_tokens", 0))
+                input_tokens = uncached + written + read if None not in (uncached, written, read) else None
+                output_tokens = token_count(usage.get("output_tokens")) if final_output_usage else None
+                counts = usage_counts(
+                    {"input": input_tokens, "output": output_tokens, "total_tokens": (
+                        input_tokens + output_tokens if input_tokens is not None and output_tokens is not None else None
+                    )}, "input", "output",
+                    cached=usage.get("cache_read_input_tokens"),
+                )
                 yield Completed(
                     end_turn=stop_reason not in ("tool_use", "pause_turn"), usage=counts,
                     continuation_state=self.capture_native(request, {"stop_reason": stop_reason}),
+                    first_text_ns=timing.first_text_delay(), output_window_ns=timing.output_window(bool(output_tokens)),
                 )
                 return

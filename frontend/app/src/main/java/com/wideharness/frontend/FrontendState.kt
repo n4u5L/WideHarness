@@ -21,6 +21,7 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.ai.core.GenerationStats
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.UIMessagePart
@@ -60,6 +61,8 @@ internal class FrontendState(
         val submitted = CompletableDeferred<Boolean>()
         val finished = CompletableDeferred<Unit>()
         val pending = mutableStateListOf<String>()
+        val responseRevisions = mutableSetOf<Long>()
+        var needsRecovery = false
         var assistant = AssistantDraft(id)
             private set
 
@@ -75,6 +78,7 @@ internal class FrontendState(
         private val parts = mutableListOf<UIMessagePart?>()
         private val drafts = mutableMapOf<String, TextDraft>()
         private var lastTextId: String? = null
+        var stats: GenerationStats? = null
 
         fun visibleParts(): List<UIMessagePart> = parts.filterNotNull()
 
@@ -343,7 +347,7 @@ internal class FrontendState(
                     ?: if (currentId == conversationId) current else conversation
                 val workspaceId = currentConversation.workspaceId?.takeIf { id -> workspaces.any { it.id == id } }
                 val submission = conversation.copy(workspaceId = workspaceId)
-                backendClient.streamTurn(
+                val missedEvents = backendClient.streamTurn(
                     config, submission, turn.id, message, onSubmitted = {
                         val latest = conversations.firstOrNull { it.id == conversationId } ?: submission
                         cacheConversation(latest.copy(
@@ -360,6 +364,7 @@ internal class FrontendState(
                         releaseAdmissionLock()
                     },
                 ) { event -> handleBackendEvent(conversationId, turn, event) }
+                turn.needsRecovery = turn.needsRecovery || missedEvents
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -367,11 +372,23 @@ internal class FrontendState(
                 updateAssistantReply(conversationId, turn.assistant)
                 backendConnected = false
                 backendErrors[conversationId] = error.message ?: "无法连接后端"
+                turn.needsRecovery = true
             } finally {
                 releaseAdmissionLock()
-                turn.submitted.complete(false)
-                if (activeTurns[conversationId] === turn) activeTurns.remove(conversationId)
-                turn.finished.complete(Unit)
+                try {
+                    if (turn.needsRecovery) {
+                        conversationLock.withLock { loadStoredMessages(conversationId, recovery = conversation) }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    loadedMessages.remove(conversationId)
+                    if (conversationId !in backendErrors) backendErrors[conversationId] = error.message ?: "无法恢复对话"
+                } finally {
+                    turn.submitted.complete(false)
+                    if (activeTurns[conversationId] === turn) activeTurns.remove(conversationId)
+                    turn.finished.complete(Unit)
+                }
             }
         }
     }
@@ -430,6 +447,28 @@ internal class FrontendState(
 
     private fun handleBackendEvent(conversationId: String, turn: BackendTurn, event: TermuxTurnEvent) {
         if (event.turnId != turn.id || event.threadId != conversationId) return
+        if (event is TermuxTurnEvent.ResponseEnd) {
+            val stats = event.stats ?: return
+            if (!turn.responseRevisions.add(stats.revision)) return
+            val assistantId = event.assistantId ?: turn.id
+            if (assistantId == turn.assistant.id) {
+                val draft = turn.assistant
+                if (stats.revision > (draft.stats?.revision ?: 0)) {
+                    draft.stats = stats
+                    updateAssistantReply(conversationId, draft)
+                }
+            } else {
+                val conversation = conversations.firstOrNull { it.id == conversationId } ?: return
+                val index = conversation.messages.indexOfLast { it.id == assistantId }
+                val message = conversation.messages.getOrNull(index) ?: return
+                if (stats.revision > (message.generationStats?.revision ?: 0)) {
+                    val messages = conversation.messages.toMutableList()
+                    messages[index] = message.copy(generationStats = stats)
+                    cacheConversation(conversation.copy(messages = messages))
+                }
+            }
+            return
+        }
         val draft = turn.assistant(event.assistantId)
         when (event) {
             is TermuxTurnEvent.Started -> backendConnected = true
@@ -448,15 +487,18 @@ internal class FrontendState(
             is TermuxTurnEvent.ToolCall -> draft.addTool(event)
             is TermuxTurnEvent.ToolOutput -> draft.finishTool(event)
             is TermuxTurnEvent.Completed -> {
+                turn.needsRecovery = event.responseCount?.let { it != turn.responseRevisions.size } == true
                 val messages = conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty()
                 if (draft.visibleParts().isNotEmpty() || messages.any { it.id == draft.id }) return
                 draft.finishText(null, event.text)
             }
             is TermuxTurnEvent.Failed -> {
+                turn.needsRecovery = true
                 draft.clearDrafts()
                 backendErrors[conversationId] = event.error
             }
             is TermuxTurnEvent.Cancelled -> {
+                turn.needsRecovery = true
                 draft.clearDrafts()
                 backendErrors[conversationId] = "请求已取消"
             }
@@ -470,14 +512,16 @@ internal class FrontendState(
         val index = conversation.messages.indexOfLast { it.id == turn.id }
         val existing = conversation.messages.getOrNull(index)
         val parts = turn.visibleParts()
-        if (parts == existing?.parts.orEmpty()) return
+        val currentStats = existing?.generationStats
+        val stats = turn.stats?.takeIf { it.revision > (currentStats?.revision ?: 0) } ?: currentStats
+        if ((existing == null && parts.isEmpty()) || (parts == existing?.parts && stats == currentStats)) return
         val messages = conversation.messages.toMutableList().apply {
             if (existing == null) {
-                add(UIMessage.assistant("").copy(id = turn.id, parts = parts))
+                add(UIMessage.assistant("").copy(id = turn.id, parts = parts, generationStats = stats))
             } else if (parts.isEmpty()) {
                 removeAt(index)
             } else {
-                set(index, existing.copy(parts = parts))
+                set(index, existing.copy(parts = parts, generationStats = stats))
             }
         }
         cacheConversation(conversation.copy(messages = messages))
@@ -542,13 +586,14 @@ internal class FrontendState(
         scope.launch { loadMessages(id) }
     }
 
-    private suspend fun loadStoredMessages(id: String) {
-        if (hasLoadedMessages(id)) return
+    private suspend fun loadStoredMessages(id: String, recovery: Conversation? = null) {
+        if (recovery == null && hasLoadedMessages(id)) return
         val rows = backendClient.readConversation(id)
         val messages = mutableListOf<UIMessage>()
         val favorites = mutableSetOf<String>()
         var header: JsonObject? = null
         var turn: AssistantDraft? = null
+        var stats: GenerationStats? = null
         var userText = ""
 
         fun finishMessage() {
@@ -567,7 +612,7 @@ internal class FrontendState(
                 }
                 generated.copy(id = messageId, createdAt = LocalDateTime.parse(requireNotNull(row.string("created_at"))))
             }
-            messages.add(message)
+            messages.add(message.copy(generationStats = stats ?: turn?.let { GenerationStats() }))
             if (row.string("favorite") == "1") favorites.add(messageId)
         }
 
@@ -576,12 +621,15 @@ internal class FrontendState(
             if (next != null) {
                 finishMessage()
                 header = next
+                stats = null
                 turn = if (next.string("role") == "assistant" && next["display"] !is JsonObject) {
                     AssistantDraft(requireNotNull(next.string("id")))
                 } else null
                 userText = ""
             } else if (row["user_text"] is JsonPrimitive) {
                 userText = row.string("user_text").orEmpty()
+            } else if (row["stats"] is JsonObject) {
+                stats = Json.decodeFromJsonElement(GenerationStats.serializer(), row.getValue("stats"))
             } else if (row["event"] is JsonObject) {
                 val draft = requireNotNull(turn)
                 when (val event = TermuxTurnEvent.decode(row.getValue("event").toString())) {
@@ -593,8 +641,16 @@ internal class FrontendState(
             }
         }
         finishMessage()
-        val conversation = conversations.firstOrNull { it.id == id } ?: return
-        cacheConversation(conversation.copy(messages = messages, favoriteMessageIds = favorites))
+        val conversation = conversations.firstOrNull { it.id == id } ?: recovery?.takeIf { rows.isNotEmpty() } ?: return
+        val currentStats = if (recovery != null) conversation.messages.mapNotNull { message ->
+            message.generationStats?.let { message.id to it }
+        }.toMap() else emptyMap()
+        cacheConversation(conversation.copy(messages = messages.map { message ->
+            val current = currentStats[message.id]
+            if (current != null && current.revision > (message.generationStats?.revision ?: 0)) {
+                message.copy(generationStats = current)
+            } else message
+        }, favoriteMessageIds = favorites))
         loadedMessages[id] = true
     }
 
@@ -663,9 +719,10 @@ internal class FrontendState(
             ?: Conversation(id = id, title = title, workspaceId = draftWorkspaceId.takeIf { currentId == id })
         val old = conversation.messages.firstOrNull { it.id == message.id }
         if (old == message) return@changeConversation
-        backendClient.saveMessage(conversation, message)
-        val messages = if (old == null) conversation.messages + message else conversation.messages.map {
-            if (it.id == message.id) message else it
+        val saved = message.copy(generationStats = null)
+        backendClient.saveMessage(conversation, saved)
+        val messages = if (old == null) conversation.messages + saved else conversation.messages.map {
+            if (it.id == message.id) saved else it
         }
         cacheConversation(conversation.copy(messages = messages))
         loadedMessages[id] = true

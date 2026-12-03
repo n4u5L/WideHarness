@@ -4,7 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.core.GenerationStats
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 
@@ -127,22 +127,9 @@ sealed interface TermuxTurnEvent {
         @SerialName("thread_id") override val threadId: String,
         @SerialName("turn_id") override val turnId: String,
         val status: String,
-        val usage: Usage? = null,
         @SerialName("assistant_id") override val assistantId: String? = null,
-    ) : TermuxTurnEvent {
-        @Serializable
-        data class Usage(
-            @SerialName("input_tokens") val input: Int,
-            @SerialName("output_tokens") val output: Int,
-            @SerialName("total_tokens") val total: Int? = null,
-        ) {
-            fun toTokenUsage() = TokenUsage(
-                promptTokens = input,
-                completionTokens = output,
-                totalTokens = total ?: (input + output),
-            )
-        }
-    }
+        val stats: GenerationStats? = null,
+    ) : TermuxTurnEvent
 
     @Serializable
     @SerialName("turn_completed")
@@ -150,6 +137,7 @@ sealed interface TermuxTurnEvent {
         @SerialName("thread_id") override val threadId: String,
         @SerialName("turn_id") override val turnId: String,
         val text: String,
+        @SerialName("response_count") val responseCount: Int? = null,
     ) : TermuxTurnEvent
 
     @Serializable

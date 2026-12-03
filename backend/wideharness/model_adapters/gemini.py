@@ -14,7 +14,7 @@ from ._common import (
     history_groups, json_text, required_string, resource_segment, result_data, result_image, usage_counts,
     user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, api_error
+from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
 
 
 class GeminiAdapter(ModelAdapter):
@@ -170,7 +170,9 @@ class GeminiAdapter(ModelAdapter):
 
     async def decode(
         self, request: SamplingRequest, tools: WireTools, events: AsyncIterator[JsonObject | None],
+        timing: StreamTiming | None = None,
     ) -> AsyncGenerator[SamplingEvent, None]:
+        timing = timing if timing is not None else StreamTiming()
         message_id = uuid4().hex
         response_id = None
         position = 0
@@ -190,12 +192,15 @@ class GeminiAdapter(ModelAdapter):
             for candidate in array(event.get("candidates", []), "Gemini candidates"):
                 candidate = as_object(candidate, "Gemini candidate")
                 if candidate.get("index", 0) != 0:
+                    timing.covered = False
                     continue
                 reason = candidate.get("finishReason")
                 content = as_object(candidate.get("content") or {}, "Gemini content")
                 for raw in array(content.get("parts", []), "Gemini parts"):
                     part = as_object(raw, "Gemini part")
                     position += 1
+                    if finished or part.get("thought") is True:
+                        timing.covered = False
                     if "functionCall" in part:
                         if reason not in (None, "FINISH_REASON_UNSPECIFIED", "STOP"):
                             continue
@@ -205,25 +210,42 @@ class GeminiAdapter(ModelAdapter):
                         if call_id is None:
                             source = f"{response_id or message_id}:{position}"
                             call_id = "gemini_" + sha256(source.encode()).hexdigest()[:40]
+                        timing.output()
                         yield self.call(
                             request, tools, part, name=call.get("name"), call_id=call_id,
                             arguments=json_text(args),
                         )
                         has_calls = True
                     elif part.get("thought") is not True and isinstance(part.get("text"), str) and part["text"]:
+                        timing.output()
+                        if timing.first_text_ns is None and part["text"].strip():
+                            timing.text(timing.received_ns)
                         yield self.text(request, part, part["text"], message_id=message_id)
                     else:
+                        if any(value for key, value in part.items() if key not in ("text", "thoughtSignature")):
+                            timing.covered = False
                         yield self.opaque(request, part)
                 if reason not in (None, "FINISH_REASON_UNSPECIFIED"):
                     if reason != "STOP":
                         raise ModelAPIError(f"Gemini stopped with {reason}")
+                    if not finished and timing.first_output_ns is not None:
+                        timing.output()
                     finished = True
         if finished:
             output_tokens = usage.get("candidatesTokenCount")
             thought_tokens = usage.get("thoughtsTokenCount", 0)
-            if type(output_tokens) is int and type(thought_tokens) is int:
-                usage["outputTokenCount"] = output_tokens + thought_tokens
+            usage["outputTokenCount"] = (
+                output_tokens + thought_tokens
+                if type(output_tokens) is int and output_tokens >= 0 and type(thought_tokens) is int and thought_tokens >= 0
+                else None
+            )
+            counts = usage_counts(
+                usage, "promptTokenCount", "outputTokenCount", "totalTokenCount", cached=usage.get("cachedContentTokenCount"),
+            )
             yield Completed(
                 end_turn=not has_calls,
-                usage=usage_counts(usage, "promptTokenCount", "outputTokenCount", "totalTokenCount"),
+                usage=counts, first_text_ns=timing.first_text_delay(),
+                output_window_ns=timing.output_window(
+                    counts is not None and bool(counts.output_tokens) and type(thought_tokens) is int and thought_tokens == 0,
+                ),
             )

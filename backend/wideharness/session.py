@@ -103,6 +103,7 @@ class Session:
         "_last_history_seq",
         "_active_turn",
         "_on_conversation_item",
+        "_on_response_end",
         "_on_assistant_text",
         "action_gate",
         "review_action",
@@ -118,6 +119,7 @@ class Session:
         selected_model: ModelSelection | None = None,
         tool_policy: ToolPolicy | None = None,
         on_conversation_item: Callable[[ConversationItem, str], None] | None = None,
+        on_response_end: Callable[[ConversationItem, str, int], None] | None = None,
         on_assistant_text: Callable[[AssistantTextUpdate, str], None] | None = None,
         action_gate: ActionGate | None = None,
         review_action: ReviewAction | None = None,
@@ -146,6 +148,7 @@ class Session:
         self._last_history_seq = 0
         self._active_turn: ActiveTurn | None = None
         self._on_conversation_item = on_conversation_item
+        self._on_response_end = on_response_end
         self._on_assistant_text = on_assistant_text
         self.action_gate = action_gate if action_gate is not None else ActionGate()
         self.review_action = review_action
@@ -313,9 +316,15 @@ class Session:
         turn = self._active_turn
         if turn is None:
             raise RuntimeError("conversation items require an active turn")
-        self._store.append(self.thread_id, turn.context.sub_id, items, assistant_id=turn.assistant_id)
+        from .model_client import ModelResponseEnd
+
+        sequences = self._store.append(self.thread_id, turn.context.sub_id, items, assistant_id=turn.assistant_id)
         if publish:
-            self.publish_conversation_items(items)
+            for item, seq in zip(items, sequences, strict=True):
+                if isinstance(item, ModelResponseEnd) and self._on_response_end is not None and seq is not None:
+                    self._on_response_end(item, turn.assistant_id, seq)
+                else:
+                    self.publish_conversation_items((item,))
 
     def publish_conversation_items(self, items: Iterable[ConversationItem]) -> None:
         turn = self._active_turn

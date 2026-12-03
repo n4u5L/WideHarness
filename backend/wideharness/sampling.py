@@ -174,6 +174,7 @@ async def try_run_sampling_request(
     message_parts: dict[tuple[str, AssistantPhase], list[str]] = {}
     drafts: set[str] = set()
     has_items = False
+    has_text = False
     completed: Completed | None = None
     status = ResponseStatus.FAILED
     aborting = False
@@ -203,7 +204,7 @@ async def try_run_sampling_request(
         return False
 
     def commit(event: OutputItemDone) -> None:
-        nonlocal has_items, final_answer
+        nonlocal has_items, has_text, final_answer
         has_items = True
         item = event.item
         dispatch_tool = not (buffer_text and pending_input.is_set())
@@ -212,6 +213,7 @@ async def try_run_sampling_request(
             in_flight.append(scheduler.start(item, dispatch=dispatch_tool))
         elif isinstance(item, AssistantMessage) and (item.message_id is not None or item.text.strip()):
             message = item
+            has_text |= bool(message.text.strip())
             if message.message_id is not None:
                 drafts.discard(message.message_id)
                 message_parts.setdefault((message.message_id, message.phase), []).append(message.text)
@@ -294,6 +296,9 @@ async def try_run_sampling_request(
                     status=status,
                     end_turn=completed.end_turn if completed is not None else None,
                     usage=completed.usage if completed is not None else None,
+                    first_text_ns=completed.first_text_ns if status is ResponseStatus.COMPLETED else None,
+                    output_window_ns=completed.output_window_ns if status is ResponseStatus.COMPLETED else None,
+                    has_text=has_text,
                 ),))
         except Exception:
             aborting = True

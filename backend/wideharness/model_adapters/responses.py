@@ -1,6 +1,7 @@
 """OpenAI Responses HTTP operations and harness sampling projection."""
 
 from collections.abc import AsyncGenerator, AsyncIterator
+from hashlib import sha256
 from uuid import uuid4
 
 from ..apply_patch import TOOL_NAME as APPLY_PATCH
@@ -15,9 +16,9 @@ from ..unified_exec import EXEC_COMMAND
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
     history_groups, json_text, required_string, resource_segment, result_data, result_image,
-    usage_counts, user_text, wire_name,
+    usage_counts, usage_detail, user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, api_error
+from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
 
 
 _OPTIONAL_CALL_TYPES = {
@@ -25,6 +26,21 @@ _OPTIONAL_CALL_TYPES = {
     "custom_tool_call": "custom_tool_call", "custom_tool_call_output": "custom_tool_call",
     "shell_call": "shell_call", "shell_call_output": "shell_call",
 }
+
+
+class _StreamedValue:
+    __slots__ = ("digest", "first_text_ns", "first_prefix")
+
+    def __init__(self) -> None:
+        self.digest = sha256()
+        self.first_text_ns: int | None = None
+        self.first_prefix: str | None = None
+
+    def append(self, fragment: str, received: int | None) -> None:
+        self.digest.update(fragment.encode("utf-8", errors="surrogatepass"))
+        if self.first_prefix is None and (visible := fragment.lstrip()):
+            self.first_text_ns = received
+            self.first_prefix = visible
 
 
 def _shell_output(call: ToolCall, output: ToolOutput) -> JsonObject:
@@ -294,11 +310,16 @@ class ResponsesAdapter(ModelAdapter):
 
     async def decode(
         self, request: SamplingRequest, tools: WireTools, events: AsyncIterator[JsonObject | None],
+        timing: StreamTiming | None = None,
     ) -> AsyncGenerator[SamplingEvent, None]:
+        timing = timing if timing is not None else StreamTiming()
         seen_indices: set[int] = set()
         seen_ids: set[str] = set()
-        done_items: list[tuple[JsonObject, object]] = []
+        done_items: list[tuple[JsonObject, object, int | None]] = []
         message_ids: dict[str | int, str] = {}
+        streamed: dict[tuple[str | None, int], _StreamedValue] = {}
+        final_parts: dict[tuple[str | None, int], tuple[bytes, int | None]] = {}
+        tool_names: dict[str, str] = {}
         has_calls = False
 
         def message_id(item_id: object, index: object) -> str | None:
@@ -334,6 +355,44 @@ class ResponsesAdapter(ModelAdapter):
                 has_calls |= isinstance(result, OutputItemDone) and isinstance(result.item, ToolCall)
             return result
 
+        def measure_item(item: JsonObject, index: object, received: int | None) -> None:
+            display_id = message_id(item.get("id"), index)
+            kind = item.get("type")
+            if kind == "message" and item.get("role") == "assistant":
+                for part_index, part in enumerate(item.get("content", [])):
+                    if not isinstance(part, dict) or part.get("type") not in ("output_text", "refusal"):
+                        timing.covered = False
+                        continue
+                    value = part.get("text" if part["type"] == "output_text" else "refusal", "")
+                    if not isinstance(value, str) or not value:
+                        continue
+                    key = (display_id, part_index)
+                    digest = sha256(value.encode("utf-8", errors="surrogatepass")).digest()
+                    received_value = streamed.get(key)
+                    complete = received_value is not None and received_value.digest.digest() == digest
+                    if not complete or part.get("annotations"):
+                        timing.covered = False
+                    if (visible := value.lstrip()):
+                        final = final_parts.get(key)
+                        if received_value is not None and received_value.first_prefix and visible.startswith(received_value.first_prefix):
+                            timing.text(received_value.first_text_ns)
+                        if final is not None and final[0] == digest:
+                            timing.text(final[1])
+                        timing.text(received)
+            elif kind in ("function_call", "custom_tool_call"):
+                value = item.get("arguments" if kind == "function_call" else "input")
+                received_value = streamed.get((display_id, -1))
+                if (
+                    not isinstance(value, str) or tool_names.get(display_id) != item.get("name")
+                    or (received_value is None and value != "") or (
+                        received_value is not None
+                        and received_value.digest.digest() != sha256(value.encode("utf-8", errors="surrogatepass")).digest()
+                    )
+                ):
+                    timing.covered = False
+            else:
+                timing.covered = False
+
         async for event in events:
             if event is None:
                 break
@@ -350,26 +409,81 @@ class ResponsesAdapter(ModelAdapter):
                     ):
                         continue
                     if fragment and (display_id := message_id(item_id, index)) is not None:
+                        timing.output()
+                        part_index = event.get("content_index", 0)
+                        if type(part_index) is int:
+                            key = (display_id, part_index)
+                            value = streamed.get(key)
+                            if value is None:
+                                value = streamed[key] = _StreamedValue()
+                            value.append(fragment, timing.received_ns)
                         yield AssistantTextDelta(display_id, fragment)
+                case "response.output_text.done" | "response.refusal.done" | "response.content_part.done":
+                    part_index = event.get("content_index", 0)
+                    part = event.get("part")
+                    data = part if isinstance(part, dict) else event
+                    value = data.get("text", data.get("refusal"))
+                    if type(part_index) is int and isinstance(value, str) and value.strip():
+                        display_id = message_id(event.get("item_id"), event.get("output_index"))
+                        key = (display_id, part_index)
+                        if key not in final_parts:
+                            final_parts[key] = (sha256(value.encode("utf-8", errors="surrogatepass")).digest(), timing.received_ns)
+                case "response.output_item.added":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                        display_id = message_id(item.get("id"), event.get("output_index"))
+                        if isinstance(name := item.get("name"), str) and name and display_id is not None:
+                            timing.output()
+                            tool_names[display_id] = name
+                            value = item.get("arguments" if item["type"] == "function_call" else "input")
+                            if isinstance(value, str) and value:
+                                recorded = streamed[(display_id, -1)] = _StreamedValue()
+                                recorded.append(value, timing.received_ns)
+                case "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta":
+                    fragment = event.get("delta")
+                    if isinstance(fragment, str) and fragment:
+                        timing.output()
+                        display_id = message_id(event.get("item_id"), event.get("output_index"))
+                        key = (display_id, -1)
+                        value = streamed.get(key)
+                        if value is None:
+                            value = streamed[key] = _StreamedValue()
+                        value.append(fragment, timing.received_ns)
                 case "response.output_item.done":
                     item = as_object(event.get("item"), "Responses output item")
-                    done_items.append((item, event.get("output_index")))
+                    done_items.append((item, event.get("output_index"), timing.received_ns))
                 case "response.completed":
                     response = as_object(event.get("response"), "completed Responses response")
                     output = array(response.get("output", []), "Responses output")
                     if output:
-                        items = [(as_object(item, "Responses output item"), index) for index, item in enumerate(output)]
-                    elif all(type(index) is int for _, index in done_items):
+                        receipts = {index: (item, received) for item, index, received in done_items if type(index) is int}
+                        items = []
+                        for index, item in enumerate(output):
+                            item = as_object(item, "Responses output item")
+                            receipt = receipts.get(index)
+                            received = receipt[1] if receipt and receipt[0].get("content") == item.get("content") else timing.received_ns
+                            items.append((item, index, received))
+                    elif all(type(index) is int for _, index, _ in done_items):
                         items = sorted(done_items, key=lambda entry: entry[1])
                     else:
                         items = done_items
-                    for item, index in items:
+                    for item, index, received in items:
                         if (result := accept(item, index)) is not None:
+                            measure_item(item, index, received)
                             yield result
                     end_turn = response.get("end_turn")
+                    raw_usage = response.get("usage")
+                    reasoning = usage_detail(raw_usage, "output_tokens_details", "reasoning_tokens")
+                    usage = usage_counts(raw_usage, "input_tokens", "output_tokens", cached=usage_detail(
+                        raw_usage, "input_tokens_details", "cached_tokens",
+                    ))
                     yield Completed(
                         end_turn=end_turn if type(end_turn) is bool else not has_calls,
-                        usage=usage_counts(response.get("usage"), "input_tokens", "output_tokens"),
+                        usage=usage,
+                        first_text_ns=timing.first_text_delay(),
+                        output_window_ns=timing.output_window(
+                            usage is not None and bool(usage.output_tokens) and type(reasoning) is int and reasoning == 0,
+                        ),
                     )
                     return
                 case "response.failed":

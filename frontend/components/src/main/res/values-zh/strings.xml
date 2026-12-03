@@ -693,8 +693,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
     <string name="chat_page_compress_keep_recent_desc">这些消息不参与压缩，原样保留在摘要之后。填 0 压缩全部消息，最能命中提示词缓存；对话太长导致压缩失败时可以多保留一些。</string>
     <string name="chat_message_usage_title">用量</string>
     <string name="chat_message_usage_steps">%1$d 步</string>
-    <string name="chat_message_usage_context_short">%1$s 上下文</string>
+    <string name="chat_message_usage_context_short">%1$s上下文</string>
+    <string name="chat_message_usage_context_with_cache">%1$s%2$s</string>
     <string name="chat_message_usage_cached_short">（已缓存 %1$s）</string>
+    <string name="chat_message_usage_cached_unknown">（缓存未知）</string>
+    <string name="chat_message_usage_first_text">首字耗时</string>
+    <string name="chat_message_usage_first_text_short">首字 %1$s</string>
     <string name="chat_message_usage_context">上下文</string>
     <string name="chat_message_usage_step_count">步数</string>
     <string name="chat_message_usage_input">输入</string>

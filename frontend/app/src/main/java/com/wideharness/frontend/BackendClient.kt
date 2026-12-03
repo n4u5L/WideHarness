@@ -63,7 +63,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         message: UIMessage,
         onSubmitted: () -> Unit,
         onEvent: (TermuxTurnEvent) -> Unit,
-    ) {
+    ): Boolean {
         val connection = connect()
         val events = connection.subscribe(turnId)
         try {
@@ -98,15 +98,16 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             onSubmitted()
             settled?.let { terminal ->
                 onEvent(terminal)
-                return
+                return true
             }
             for (event in events) {
                 onEvent(event)
                 when (event) {
-                    is TermuxTurnEvent.Completed, is TermuxTurnEvent.Cancelled, is TermuxTurnEvent.Failed -> return
+                    is TermuxTurnEvent.Completed, is TermuxTurnEvent.Cancelled, is TermuxTurnEvent.Failed -> return false
                     else -> Unit
                 }
             }
+            return true
         } finally {
             connection.unsubscribe(turnId)
         }

@@ -25,11 +25,12 @@ from .compaction import ContextBudgetError
 from .environment_selection import TurnEnvironmentRequest, TurnEnvironmentSelection
 from .file_tools import ImageToolResult
 from .local_exec import TermuxExecEnvironment
+from .message_stats import MessageStats
 from .model_adapters import ModelAPIError, ModelProtocol, create_model_client
 from .model_adapters._common import ModelAdapter, call_arguments, result_data
 from .model_client import (
     AssistantMessage, AssistantTextDelta, AssistantTextUpdate, ConversationItem, ModelResponseEnd,
-    RetryableSamplingError, ToolOutput, UserMessage,
+    ResponseStatus, RetryableSamplingError, ToolOutput, UserMessage,
 )
 from .model_info import InputModality, ModelInfo, ReasoningEffortPreset, ReasoningLevel, ResponsesPatchMode
 from .session import ModelSelection, Session
@@ -114,6 +115,8 @@ class _RunningTurn:
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] = field(init=False)
     cleanup: asyncio.Task[None] | None = None
+    stats: dict[str, MessageStats] = field(default_factory=dict)
+    responses: int = 0
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -327,6 +330,7 @@ class TermuxBackend:
             thread_id=thread_id, working_directory=workdir, selected_model=selection,
             tool_policy=tool_policy,
             on_conversation_item=partial(self._publish_item, thread_id),
+            on_response_end=partial(self._publish_response_end, thread_id),
             on_assistant_text=partial(self._publish_assistant_text, thread_id),
         )
         session.select_environments((TurnEnvironmentRequest(
@@ -561,13 +565,24 @@ class TermuxBackend:
             self._store.recover_thread(thread_id)
         for message in self._store.messages(thread_id):
             yield {"message": {key: message[key] for key in ("id", "role", "display", "favorite", "created_at")}}
-            if message["display"] is not None:
+            saved = message["display"] is not None
+            if saved and message["role"] != "assistant":
                 continue
-            for item in self._store.display_items(message["seq"]):
+            stats = MessageStats() if message["role"] == "assistant" else None
+            has_text = False
+            for seq, item in self._store.display_items(message["seq"], display_saved=saved):
                 if isinstance(item, UserMessage):
                     yield {"user_text": item.text}
+                elif isinstance(item, ModelResponseEnd):
+                    if stats is not None:
+                        stats.apply(seq, item, legacy_has_text=has_text)
+                    has_text = False
                 elif (event := _item_event(thread_id, message["id"], item)) is not None:
+                    if isinstance(item, AssistantMessage):
+                        has_text |= bool(item.text.strip())
                     yield {"event": event}
+            if stats is not None and (snapshot := stats.snapshot()) is not None:
+                yield {"stats": snapshot}
 
     def save_message(
         self, thread_id: str, display: dict[str, Any], text: str, title: str = "", workspace_id: str | None = None,
@@ -743,6 +758,7 @@ class TermuxBackend:
             outcome = {"event": "turn_cancelled"}
         if outcome["event"] != "turn_completed":
             self._schedule_process_cleanup(session, running)
+        outcome["response_count"] = running.responses
         try:
             self._settle_turn(turn, outcome)
         finally:
@@ -806,6 +822,27 @@ class TermuxBackend:
             event["assistant_id"] = assistant_id
             self._events._publish(event)
 
+    def _publish_response_end(self, thread_id: str, item: ConversationItem, assistant_id: str, seq: int) -> None:
+        assert isinstance(item, ModelResponseEnd)
+        running = self._running[thread_id]
+        if item.status is ResponseStatus.COMPLETED:
+            stats = running.stats.setdefault(assistant_id, MessageStats())
+            if seq <= stats.revision:
+                return
+            stats.apply(seq, item)
+            running.responses += 1
+        if not running.cancel.is_set():
+            self._publish(
+                "response_end", thread_id, running.turn_id, assistant_id=assistant_id, status=item.status.value,
+                usage=_event_usage(item),
+                stats=running.stats[assistant_id].snapshot() if item.status is ResponseStatus.COMPLETED else None,
+            )
+
+
+def _event_usage(item: ModelResponseEnd) -> dict | None:
+    usage = item.usage
+    return asdict(usage) if usage is not None and usage.input_tokens is not None and usage.output_tokens is not None else None
+
 
 def _item_event(thread_id: str, turn_id: str, item: ConversationItem) -> dict[str, Any] | None:
     fields = {"thread_id": thread_id, "turn_id": turn_id}
@@ -823,5 +860,5 @@ def _item_event(thread_id: str, turn_id: str, item: ConversationItem) -> dict[st
         return {**fields, "event": "tool_call", "arguments": call_arguments(item)}
     if isinstance(item, ModelResponseEnd):
         return {**fields, "event": "response_end", "status": item.status.value,
-                "usage": asdict(item.usage) if item.usage is not None else None}
+                "usage": _event_usage(item)}
     return None

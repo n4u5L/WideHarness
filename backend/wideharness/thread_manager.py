@@ -36,6 +36,7 @@ class ThreadManager:
         parent_thread_id: str | None = None,
         tool_policy: ToolPolicy | None = None,
         on_conversation_item: Callable[[ConversationItem, str], None] | None = None,
+        on_response_end: Callable[[ConversationItem, str, int], None] | None = None,
         on_assistant_text: Callable[[AssistantTextUpdate, str], None] | None = None,
     ) -> Session:
         """Start a root thread or a child with its own startup policy."""
@@ -52,6 +53,7 @@ class ThreadManager:
             selected_model=selected_model,
             tool_policy=tool_policy,
             on_conversation_item=on_conversation_item,
+            on_response_end=on_response_end,
             on_assistant_text=on_assistant_text,
             action_gate=self._action_gate,
             review_action=self._review_action,
