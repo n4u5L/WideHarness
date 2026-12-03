@@ -60,10 +60,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,11 +89,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ModelCapabilities
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.ResponsesPatchMode
+import me.rerere.ai.provider.modelMetadataScope
 import me.rerere.ai.provider.filterByKeywords
 import me.rerere.ai.provider.supportsQuota
 import me.rerere.ai.registry.ModelRegistry
@@ -452,6 +458,17 @@ private fun ModelList(
             value.copy(loading = false, error = e)
         }
     }
+    val metadataScope = (providerSetting as? ProviderSetting.ApiKey)?.modelMetadataScope()
+    LaunchedEffect(remoteModels, providerSetting) {
+        if (remoteModels.loading || remoteModels.error != null || metadataScope == null) return@LaunchedEffect
+        val discovered = remoteModels.models.mapNotNull { model ->
+            model.discoveredMetadata?.takeIf { it.scope == metadataScope }?.let { model.id to it }
+        }.toMap()
+        val refreshed = providerSetting.models.map { model ->
+            discovered[model.id]?.let { model.copy(discoveredMetadata = it) } ?: model
+        }
+        if (refreshed != providerSetting.models) onUpdateProvider(providerSetting.copyProvider(models = refreshed))
+    }
     var expanded by rememberSaveable { mutableStateOf(true) }
     val lazyListState = rememberLazyListState()
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
@@ -536,14 +553,16 @@ private fun ModelSettingsForm(
     fun setModelId(id: String) {
         val inputModality = ModelRegistry.MODEL_INPUT_MODALITIES.getData(id)
         val outputModality = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(id)
-        val abilities = ModelRegistry.MODEL_ABILITIES.getData(id)
         onModelChange(
             model.copy(
                 id = model.id.copy(modelId = id),
                 displayName = id,
                 inputModalities = inputModality,
                 outputModalities = outputModality,
-                abilities = abilities
+                abilities = emptyList(),
+                discoveredMetadata = null,
+                capabilities = ModelCapabilities(),
+                capabilityScope = null,
             )
         )
     }
@@ -619,11 +638,23 @@ private fun ModelSettingsForm(
                         )
 
                         if (model.type == ModelType.CHAT) {
+                            val scope = (parentProvider as? ProviderSetting.ApiKey)?.modelMetadataScope()
                             ModalAbilitySelector(
-                                abilities = model.abilities,
-                                onUpdateAbilities = {
-                                    onModelChange(model.copy(abilities = it))
-                                }
+                                abilities = scope?.let(model::abilitiesFor) ?: model.abilities,
+                                onToggle = { ability, checked ->
+                                    if (scope == null) {
+                                        val abilities = if (checked) model.abilities + ability else model.abilities - ability
+                                        onModelChange(model.copy(abilities = abilities))
+                                    } else {
+                                        val current = model.capabilitiesFor(scope)
+                                        val updated = when (ability) {
+                                            ModelAbility.TOOL -> current.copy(supportsToolCalls = checked)
+                                            ModelAbility.REASONING -> current.copy(supportsReasoning = checked)
+                                        }
+                                        onModelChange(model.copy(abilities = model.abilities - ability,
+                                            capabilities = updated, capabilityScope = scope))
+                                    }
+                                },
                             )
 
                             ModelContextLengthSelector(
@@ -645,6 +676,16 @@ private fun ModelSettingsForm(
                             .padding(vertical = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
+                        if (model.type == ModelType.CHAT && parentProvider is ProviderSetting.ApiKey) {
+                            val scope = parentProvider.modelMetadataScope()
+                            ModelTransportSettings(
+                                capabilities = model.capabilitiesFor(scope),
+                                responses = parentProvider is ProviderSetting.OpenAI && parentProvider.useResponseApi,
+                                openAi = parentProvider is ProviderSetting.OpenAI,
+                                reasoning = ModelAbility.REASONING in model.abilitiesFor(scope),
+                                onChange = { onModelChange(model.copy(capabilities = it, capabilityScope = scope)) },
+                            )
+                        }
                         // 覆盖配置是提供商的独立副本，账号凭据不能复制出去，账号型提供商不支持覆盖
                         if (parentProvider is ProviderSetting.ApiKey) {
                             ProviderOverrideSettings(
@@ -720,12 +761,10 @@ private fun AddModelButton(
             onModelSelected = { model ->
                 val inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(model.modelId)
                 val outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(model.modelId)
-                val abilities = ModelRegistry.MODEL_ABILITIES.getData(model.modelId)
                 onAddModel(
                     model.copy(
                         inputModalities = inputModalities,
                         outputModalities = outputModalities,
-                        abilities = abilities
                     )
                 )
             },
@@ -741,7 +780,6 @@ private fun AddModelButton(
                             model.copy(
                                 inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(model.modelId),
                                 outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(model.modelId),
-                                abilities = ModelRegistry.MODEL_ABILITIES.getData(model.modelId)
                             )
                         }
                     )
@@ -997,7 +1035,8 @@ private fun ModelPicker(
                                             it.copy(
                                                 inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(it.modelId),
                                                 outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(it.modelId),
-                                                abilities = ModelRegistry.MODEL_ABILITIES.getData(it.modelId),
+                                                abilities = listOfNotNull(ModelAbility.REASONING
+                                                    .takeIf { _ -> it.discoveredMetadata?.supportsReasoning == true }),
                                             )
                                         }
                                         ModelModalityTag(
@@ -1145,9 +1184,9 @@ private fun ModelModalitySelector(
 }
 
 @Composable
-fun ModalAbilitySelector(
+private fun ModalAbilitySelector(
     abilities: List<ModelAbility>,
-    onUpdateAbilities: (List<ModelAbility>) -> Unit
+    onToggle: (ModelAbility, Boolean) -> Unit,
 ) {
     Text(
         stringResource(R.string.setting_provider_page_abilities),
@@ -1156,9 +1195,7 @@ fun ModalAbilitySelector(
     ConnectedMultiChoiceButtons(
         options = ModelAbility.entries,
         selected = abilities,
-        onToggle = { ability, checked ->
-            onUpdateAbilities(if (checked) abilities + ability else abilities - ability)
-        },
+        onToggle = onToggle,
     ) { ability, selected ->
         ConnectedChoiceLabel(
             text = stringResource(
@@ -1177,18 +1214,106 @@ fun ModalAbilitySelector(
 private val ContextLengthPresets = listOf(128_000, 200_000, 1_000_000)
 
 @Composable
-private fun ModelContextLengthSelector(
-    contextLength: Int,
-    onUpdateContextLength: (Int) -> Unit
+private fun ModelTransportSettings(
+    capabilities: ModelCapabilities,
+    responses: Boolean,
+    openAi: Boolean,
+    reasoning: Boolean,
+    onChange: (ModelCapabilities) -> Unit,
 ) {
-    var custom by remember { mutableStateOf(contextLength !in ContextLengthPresets) }
+    if (responses) {
+        Text("apply_patch", style = MaterialTheme.typography.titleSmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ResponsesPatchMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = capabilities.responsesPatchMode == mode,
+                    onClick = { onChange(capabilities.copy(responsesPatchMode = mode)) },
+                    label = { Text(mode.name.lowercase()) },
+                )
+            }
+        }
+        CapabilitySwitch(stringResource(R.string.model_native_shell), capabilities.supportsNativeShell) {
+            onChange(capabilities.copy(supportsNativeShell = it))
+        }
+        if (reasoning) {
+            CapabilitySwitch(stringResource(R.string.model_encrypted_reasoning), capabilities.supportsEncryptedReasoning) {
+                onChange(capabilities.copy(supportsEncryptedReasoning = it))
+            }
+        }
+    }
+    if (openAi) {
+        CapabilitySwitch(stringResource(R.string.model_original_image_detail), capabilities.supportsImageDetailOriginal) {
+            onChange(capabilities.copy(supportsImageDetailOriginal = it))
+        }
+    }
+    CapabilitySwitch(stringResource(R.string.model_strict_tools), capabilities.supportsStrictToolSchemas) {
+        onChange(capabilities.copy(supportsStrictToolSchemas = it))
+    }
+    if (responses || !openAi) {
+        CapabilitySwitch(stringResource(R.string.model_tool_output_schema), capabilities.supportsToolOutputSchema) {
+            onChange(capabilities.copy(supportsToolOutputSchema = it))
+        }
+    }
+    if (reasoning) {
+        val efforts = ReasoningLevel.entries.filter { it != ReasoningLevel.AUTO }.map { it.effort }
+        val allowed = capabilities.reasoningEfforts
+        CapabilitySwitch(stringResource(R.string.model_limit_reasoning_efforts), allowed != null) { limit ->
+            onChange(capabilities.copy(reasoningEfforts = efforts.takeIf { limit }, defaultReasoningEffort = null))
+        }
+        if (allowed != null) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                efforts.forEach { effort ->
+                    FilterChip(
+                        selected = effort in allowed,
+                        onClick = {
+                            val next = if (effort in allowed) allowed - effort else allowed + effort
+                            onChange(capabilities.copy(reasoningEfforts = next,
+                                defaultReasoningEffort = capabilities.defaultReasoningEffort?.takeIf { it in next }))
+                        },
+                        label = { Text(effort) },
+                    )
+                }
+            }
+            if (allowed.isNotEmpty()) {
+                Text(stringResource(R.string.model_default_reasoning_effort), style = MaterialTheme.typography.titleSmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    (listOf<String?>(null) + allowed).forEach { effort ->
+                        FilterChip(
+                            selected = capabilities.defaultReasoningEffort == effort,
+                            onClick = { onChange(capabilities.copy(defaultReasoningEffort = effort)) },
+                            label = { Text(effort ?: stringResource(R.string.reasoning_auto)) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CapabilitySwitch(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun ModelContextLengthSelector(
+    contextLength: Int?,
+    onUpdateContextLength: (Int?) -> Unit
+) {
+    var custom by remember { mutableStateOf(contextLength != null && contextLength !in ContextLengthPresets) }
     // 输入过程中允许为空，只有合法的正整数才写回模型
-    var customText by remember { mutableStateOf(contextLength.toString()) }
+    var customText by remember { mutableStateOf(contextLength?.toString().orEmpty()) }
 
     Text(
         stringResource(R.string.setting_provider_page_context_length),
         style = MaterialTheme.typography.titleSmall
     )
+    TextButton(onClick = { custom = false; customText = ""; onUpdateContextLength(null) }) {
+        Text(stringResource(R.string.setting_model_page_reset_to_default))
+    }
     // null 表示自定义
     ConnectedChoiceButtons(
         options = ContextLengthPresets + null,
@@ -1211,13 +1336,14 @@ private fun ModelContextLengthSelector(
             value = customText,
             onValueChange = { value ->
                 customText = value.filter { it.isDigit() }
-                customText.toIntOrNull()?.takeIf { it > 0 }?.let(onUpdateContextLength)
+                if (customText.isEmpty()) onUpdateContextLength(null)
+                else customText.toIntOrNull()?.takeIf { it > 0 }?.let(onUpdateContextLength)
             },
             modifier = Modifier.fillMaxWidth(),
             suffix = { Text("tokens") },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             singleLine = true,
-            isError = (customText.toIntOrNull() ?: 0) <= 0,
+            isError = customText.isNotEmpty() && (customText.toIntOrNull() ?: 0) <= 0,
         )
     }
 }

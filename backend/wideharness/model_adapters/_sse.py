@@ -1,14 +1,35 @@
-"""Async JSON-over-SSE transport shared by the model adapters."""
+"""Native JSON and SSE transport shared by the model adapters."""
 
 import json
-from collections.abc import AsyncGenerator
+import re
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Any, Never
 
 import httpx
 
-from ..model_client import RetryableSamplingError
-
 JsonObject = dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class NativeResponse:
+    status: int
+    request_id: str | None
+    data: JsonObject = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class NativeEvent:
+    event: str
+    event_id: str | None
+    request_id: str | None
+    data: JsonObject | None = field(repr=False)
+
+    @property
+    def type(self) -> str:
+        kind = self.data.get("type") if self.data is not None else None
+        return kind if isinstance(kind, str) else self.event
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> JsonObject:
@@ -34,37 +55,32 @@ class ModelAPIError(RuntimeError):
     def __init__(
         self, message: str, *, code: str | None = None, status: int | None = None, param: str | None = None,
         validation_issues: tuple[tuple[str, str, str], ...] = (),
+        kind: str = "invalid_response", request_id: str | None = None,
+        body: JsonObject | None = None, outcome_unknown: bool = False,
     ):
         super().__init__(message)
         self.code = code
         self.status = status
         self.param = param
         self.validation_issues = validation_issues
+        self.kind = kind
+        self.request_id = request_id
+        self.body = body
+        self.outcome_unknown = outcome_unknown
 
     @property
     def context_window_exceeded(self) -> bool:
+        if self.kind != "http" or self.status not in (400, 413):
+            return False
         if self.code in ("context_length_exceeded", "context_window_exceeded", "max_input_tokens_exceeded"):
             return True
-        if self.status not in (None, 400, 413):
-            return False
         message = str(self).lower()
         return message.startswith(("prompt is too long:", "the input token count ")) and "token" in message
 
 
-_TERMINAL_ERRORS = frozenset({
-    "insufficient_quota", "billing_hard_limit_reached", "context_length_exceeded",
-    "invalid_request_error", "authentication_error", "permission_error",
-})
-_RETRYABLE_ERRORS = frozenset({
-    "server_error", "internal_server_error", "api_error", "overloaded_error",
-    "rate_limit_error", "rate_limit_exceeded", "temporarily_unavailable",
-    "internal", "unavailable", "deadline_exceeded", "resource_exhausted",
-})
-
-
 def api_error(
-    event: JsonObject, *, status: int | None = None,
-) -> ModelAPIError | RetryableSamplingError:
+    event: JsonObject, *, status: int | None = None, request_id: str | None = None,
+) -> ModelAPIError:
     data = event.get("error", event)
     if not isinstance(data, dict):
         data = {}
@@ -76,10 +92,6 @@ def api_error(
     message = data.get("message") or event.get("message")
     if not isinstance(message, str) or not message:
         message = f"model API returned HTTP {status}" if status is not None else "model stream failed"
-    http_retry = status in (408, 409, 429) or status is not None and 500 <= status <= 599
-    stream_retry = status is None and not _RETRYABLE_ERRORS.isdisjoint(codes)
-    if _TERMINAL_ERRORS.isdisjoint(codes) and (http_retry or stream_retry):
-        return RetryableSamplingError(message)
     param = data.get("param")
     issues = []
     details = data.get("detail")
@@ -92,7 +104,9 @@ def api_error(
                 issues.append((kind, ".".join(str(part) for part in location), description))
     return ModelAPIError(
         message, code=code, status=status, param=param if isinstance(param, str) else None,
-        validation_issues=tuple(issues),
+        validation_issues=tuple(issues), kind="http" if status is not None else "stream",
+        request_id=request_id, body=event,
+        outcome_unknown=status is not None and (status == 408 or status >= 500),
     )
 
 
@@ -109,54 +123,144 @@ async def _error_body(response: httpx.Response) -> JsonObject:
     return data if isinstance(data, dict) else {}
 
 
-async def stream_sse(
-    client: httpx.AsyncClient, url: str, headers: dict[str, str], payload: JsonObject,
-) -> AsyncGenerator[JsonObject | None, None]:
-    """Yield one JSON object per SSE event, with None for the [DONE] sentinel."""
+def _request_id(response: httpx.Response) -> str | None:
+    return (
+        response.headers.get("x-request-id") or response.headers.get("request-id")
+        or response.headers.get("x-goog-request-id")
+    )
+
+
+@asynccontextmanager
+async def _open_response(
+    client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str],
+    payload: JsonObject | None, params: JsonObject | None, *, accept: str,
+) -> AsyncIterator[httpx.Response]:
+    response = None
     try:
         async with client.stream(
-            "POST", url, headers={"Accept": "text/event-stream", **headers},
-            json=payload, follow_redirects=False,
+            method, url, headers={"Accept": accept, **headers},
+            json=payload, params=params, follow_redirects=False,
         ) as response:
-            if response.is_error or response.is_redirect:
+            if not response.is_success:
                 try:
                     body = await _error_body(response)
-                except httpx.TransportError:
+                except (httpx.TransportError, httpx.DecodingError):
                     body = {}
-                raise api_error(body, status=response.status_code)
+                raise api_error(body, status=response.status_code, request_id=_request_id(response))
+            yield response
+    except (httpx.TransportError, httpx.DecodingError) as error:
+        before_send = response is None and isinstance(
+            error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout),
+        )
+        raise ModelAPIError(
+            f"model transport interrupted ({type(error).__name__})", kind="transport",
+            request_id=_request_id(response) if response is not None else None,
+            outcome_unknown=not before_send,
+        ) from error
+
+
+async def request_json(
+    client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str],
+    payload: JsonObject | None, params: JsonObject | None,
+) -> NativeResponse:
+    async with _open_response(client, method, url, headers, payload, params, accept="application/json") as response:
+        try:
+            data = load_json(await response.aread())
+            if not isinstance(data, dict):
+                raise ValueError("expected JSON object")
+        except (UnicodeError, ValueError) as error:
+            raise ModelAPIError("invalid JSON in model response", request_id=_request_id(response)) from error
+        return NativeResponse(response.status_code, _request_id(response), data)
+
+
+_LINE_BREAK = re.compile(rb"[\r\n]")
+
+
+async def _sse_lines(response: httpx.Response) -> AsyncGenerator[bytes, None]:
+    tail = bytearray()
+    skip_lf = False
+    async for chunk in response.aiter_bytes():
+        if not chunk:
+            continue
+        start = int(skip_lf and chunk.startswith(b"\n"))
+        skip_lf = False
+        for match in _LINE_BREAK.finditer(chunk, start):
+            index = match.start()
+            if index < start:
+                continue
+            line = chunk[start:index]
+            if tail:
+                tail.extend(line)
+                line = bytes(tail)
+                tail.clear()
+            start = index + 1
+            if chunk[index] == 13:
+                if start == len(chunk):
+                    skip_lf = True
+                elif chunk[start] == 10:
+                    start += 1
+            yield line
+        tail.extend(chunk[start:])
+    if tail and not tail.startswith(b":"):
+        raise ModelAPIError("model stream ended inside an SSE line", kind="incomplete", request_id=_request_id(response))
+
+
+async def stream_events(
+    client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str],
+    payload: JsonObject | None = None, params: JsonObject | None = None, *, require_framed_eof: bool = False,
+) -> AsyncGenerator[NativeEvent, None]:
+    async with _open_response(client, method, url, headers, payload, params, accept="text/event-stream") as response:
+        request_id = _request_id(response)
+        try:
             mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if mime != "text/event-stream":
-                raise ModelAPIError("model endpoint did not return an SSE stream")
-            response.encoding = "utf-8"
+                raise ModelAPIError("model endpoint did not return an SSE stream", request_id=request_id)
             data_lines: list[str] = []
             name = ""
+            event_id = None
             first_line = True
-            async for line in response.aiter_lines():
-                if first_line:
-                    line = line.removeprefix("\ufeff")
+            async with aclosing(_sse_lines(response)) as lines:
+                async for raw in lines:
+                    line = raw.decode("utf-8-sig" if first_line else "utf-8")
                     first_line = False
-                if not line:
-                    if data_lines:
-                        data = "\n".join(data_lines)
-                        if data.strip() == "[DONE]":
-                            yield None
-                        else:
-                            try:
-                                event = load_json(data)
-                            except ValueError as error:
-                                raise ModelAPIError("invalid JSON in model stream") from error
-                            if not isinstance(event, dict):
-                                raise ModelAPIError("model stream event must be a JSON object")
-                            if name and "type" not in event:
-                                event["type"] = name
-                            yield event
-                    data_lines.clear()
-                    name = ""
-                    continue
-                field, _, value = line.partition(":")
-                if field == "data":
-                    data_lines.append(value.removeprefix(" "))
-                elif field == "event":
-                    name = value.removeprefix(" ")
-    except (httpx.TransportError, httpx.DecodingError) as error:
-        raise RetryableSamplingError(f"model transport interrupted ({type(error).__name__})") from error
+                    if not line:
+                        if data_lines:
+                            data = "\n".join(data_lines)
+                            data_lines.clear()
+                            event = None if data == "[DONE]" else load_json(data)
+                            if not isinstance(event, dict) and data != "[DONE]":
+                                raise ValueError("expected JSON object")
+                            yield NativeEvent(name or "message", event_id, request_id, event)
+                        name = ""
+                        continue
+                    field_name, _, value = line.partition(":")
+                    value = value.removeprefix(" ")
+                    if field_name == "data":
+                        data_lines.append(value)
+                    elif field_name == "event":
+                        name = value
+                    elif field_name == "id" and "\x00" not in value:
+                        event_id = value
+            if data_lines:
+                raise ModelAPIError("model stream ended inside an SSE event", kind="incomplete", request_id=request_id)
+            if require_framed_eof and response.http_version.startswith("HTTP/1.") and not (
+                response.headers.get("content-length") is not None
+                or response.headers.get("transfer-encoding", "").lower().strip() == "chunked"
+            ):
+                raise ModelAPIError("model stream ended without a verifiable HTTP boundary", kind="incomplete", request_id=request_id)
+        except (UnicodeError, ValueError) as error:
+            raise ModelAPIError("invalid JSON or UTF-8 in model stream", request_id=request_id) from error
+
+
+async def stream_sse(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str], payload: JsonObject,
+    *, params: JsonObject | None = None, require_framed_eof: bool = False,
+) -> AsyncGenerator[JsonObject | None, None]:
+    async with aclosing(stream_events(
+        client, "POST", url, headers, payload, params, require_framed_eof=require_framed_eof,
+    )) as events:
+        async for frame in events:
+            event = frame.data
+            if event is not None and frame.event != "message" and "type" not in event:
+                event["type"] = frame.event
+            yield event

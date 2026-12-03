@@ -1,6 +1,5 @@
-"""OpenAI Responses over HTTP, replaying full history without stored responses."""
+"""OpenAI Responses HTTP operations and harness sampling projection."""
 
-import re
 from collections.abc import AsyncGenerator, AsyncIterator
 from uuid import uuid4
 
@@ -9,28 +8,18 @@ from ..model_client import (
     AssistantMessage, AssistantPhase, AssistantTextDelta, Completed, ModelOutputItem, ModelResponseEnd, ResponseStatus,
     OutputItemDone, SamplingEvent, SamplingRequest, ToolOutput,
 )
-from ..model_info import ReasoningLevel
+from ..model_info import ReasoningLevel, ResponsesPatchMode
 from ..process_manager import ShellBatchOutput, ShellCommandResult
 from ..tool_types import CustomToolPayload, PatchOperationPayload, ShellBatchPayload, ToolCall
 from ..unified_exec import EXEC_COMMAND
 from ._common import (
-    AssistantResponse, ModelAdapter, NativeItem, WireTools, array, as_object, call_arguments,
-    history_groups, json_text, required_string, result_data, result_image, supports_openai_strict_tools,
+    AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
+    history_groups, json_text, required_string, resource_segment, result_data, result_image,
     usage_counts, user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, api_error
-from ._tool_capabilities import ToolCapability
+from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, api_error
 
 
-_NATIVE_PATCH_MODELS = frozenset({
-    "gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-pro", "gpt-5.5",
-    "gpt-5.6-cyber", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
-    "gpt-6-astra", "gpt-6-cyber", "gpt-6-luna", "gpt-6-sol",
-    "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
-})
-_NATIVE_SHELL_MODELS = frozenset({
-    "gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-pro", "gpt-5.5", "gpt-6.2-astra",
-})
 _OPTIONAL_CALL_TYPES = {
     "apply_patch_call": "apply_patch_call", "apply_patch_call_output": "apply_patch_call",
     "custom_tool_call": "custom_tool_call", "custom_tool_call_output": "custom_tool_call",
@@ -72,14 +61,50 @@ class ResponsesAdapter(ModelAdapter):
     default_base_url = "https://api.openai.com/v1"
     api_key_header = "Authorization"
     api_key_prefix = "Bearer "
+    native_resource = "/responses"
+    native_end_events = frozenset({
+        "response.completed", "response.failed", "response.incomplete", "response.cancelled", "response.canceled",
+    })
 
     def request_path(self, request: SamplingRequest) -> str:
-        return "/responses"
+        return self.native_resource
 
-    def _supports_freeform(self, request: SamplingRequest) -> bool:
-        return request.model_selection.model_id.rsplit("/", 1)[-1].startswith(
-            ("gpt-5", "gpt-6", "codex"),
-        )
+    def _response_path(self, response_id: str) -> str:
+        return f"{self.native_resource}/{resource_segment(response_id, 'response ID')}"
+
+    async def retrieve_native(self, response_id: str, *, query: JsonObject | None = None) -> NativeResponse:
+        if query is not None and query.get("stream") not in (None, False):
+            raise ValueError("use resume_native to stream a stored response")
+        return await self._native_request("GET", self._response_path(response_id), query=query)
+
+    def resume_native(
+        self, response_id: str, *, starting_after: int | None = None, query: JsonObject | None = None,
+    ) -> AsyncGenerator[NativeEvent, None]:
+        """Stream an existing response, rather than submitting a new generation."""
+        query = {} if query is None else dict(query)
+        if query.get("stream", True) is not True or (starting_after is not None and "starting_after" in query):
+            raise ValueError("conflicting response resume options")
+        query["stream"] = True
+        if starting_after is not None:
+            if type(starting_after) is not int or starting_after < -1:
+                raise ValueError("starting_after must be a sequence number")
+            query["starting_after"] = starting_after
+        return self._native_stream("GET", self._response_path(response_id), query=query)
+
+    async def list_input_items_native(self, response_id: str, *, query: JsonObject | None = None) -> NativeResponse:
+        return await self._native_request("GET", f"{self._response_path(response_id)}/input_items", query=query)
+
+    async def delete_native(self, response_id: str) -> NativeResponse:
+        return await self._native_request("DELETE", self._response_path(response_id))
+
+    async def cancel_native(self, response_id: str) -> NativeResponse:
+        return await self._native_request("POST", f"{self._response_path(response_id)}/cancel")
+
+    async def compact_native(self, payload: JsonObject) -> NativeResponse:
+        return await self._native_request("POST", f"{self.native_resource}/compact", payload=payload)
+
+    async def count_input_tokens_native(self, payload: JsonObject) -> NativeResponse:
+        return await self._native_request("POST", f"{self.native_resource}/input_tokens", payload=payload)
 
     def _native_for_replay(
         self, item: ModelOutputItem, request: SamplingRequest, supported_types: set[str],
@@ -94,10 +119,13 @@ class ResponsesAdapter(ModelAdapter):
         return native
 
     def request_body(self, request: SamplingRequest, tools: WireTools) -> JsonObject:
-        freeform = self._supports_freeform(request) and tools.use(ToolCapability.CUSTOM)
-        model = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", request.model_selection.model_id.rsplit("/", 1)[-1])
-        native_patch = model in _NATIVE_PATCH_MODELS and tools.use(ToolCapability.NATIVE_PATCH)
-        native_shell = model in _NATIVE_SHELL_MODELS and tools.use(ToolCapability.NATIVE_SHELL)
+        model = request.model_info
+        patch_mode = model.responses_patch_mode
+        patch = next((tool for tool in tools.declarations if tool["name"] == APPLY_PATCH.name), None)
+        native_patch = (patch_mode is ResponsesPatchMode.NATIVE and patch is not None
+                        and "environment_id" not in patch["parameters"].get("properties", {}))
+        freeform = patch_mode is ResponsesPatchMode.CUSTOM and APPLY_PATCH.name in tools.freeform_grammars
+        native_shell = model.supports_native_shell is True and tools.accepts_shell_batch
         supported_types = {
             kind for kind, enabled in (
                 ("custom_tool_call", freeform), ("apply_patch_call", native_patch), ("shell_call", native_shell),
@@ -126,7 +154,6 @@ class ResponsesAdapter(ModelAdapter):
                 while response_items and response_items[-1].get("type") == "reasoning":
                     response_items.pop()
             items.extend(response_items)
-            images: list[JsonObject] = []
             for call, output in group.paired_results():
                 native = self._native_for_replay(call, request, supported_types)
                 if native is not None and native.get("type") == "shell_call":
@@ -148,22 +175,13 @@ class ResponsesAdapter(ModelAdapter):
                 if (image := result_image(output, request)) is not None:
                     detail = "original" if (
                         image.detail == "original" and request.model_info.supports_image_detail_original
-                        and tools.use(ToolCapability.ORIGINAL_DETAIL)
                     ) else "high"
                     image_part = {"type": "input_image", "image_url": image.data_url, "detail": detail}
-                    if tools.use(ToolCapability.IMAGE_RESULT):
-                        contents = [{"type": "input_text", "text": contents}, image_part]
-                    else:
-                        images.extend([
-                            {"type": "input_text", "text": f"Image from tool result {call.call_id}: {image.path}"},
-                            image_part,
-                        ])
+                    contents = [{"type": "input_text", "text": contents}, image_part]
                 items.append({
                     "type": output_type, "call_id": call.call_id,
                     "output": contents,
                 })
-            if images:
-                items.append({"role": "user", "content": images})
         if (
             request.history and isinstance(end := request.history[-1], ModelResponseEnd)
             and end.status is ResponseStatus.DISCONNECTED
@@ -174,29 +192,28 @@ class ResponsesAdapter(ModelAdapter):
             "model": request.model_selection.model_id, "input": items,
             "stream": True, "store": False,
         }
-        if request.model_info.supports_reasoning is not False:
+        if model.supports_encrypted_reasoning is True and model.supports_reasoning is True:
             body["include"] = ["reasoning.encrypted_content"]
-            level = request.turn.reasoning_level
-            if level is not None and level is not ReasoningLevel.AUTO:
-                body["reasoning"] = {"effort": level.value}
+        level = model.resolve_reasoning(request.turn.reasoning_level)
+        if level is not None and level is not ReasoningLevel.AUTO:
+            body["reasoning"] = {"effort": level.value}
         if tools.declarations:
-            strict = supports_openai_strict_tools(request.model_selection.model_id)
+            strict = model.supports_strict_tool_schemas is True
             declarations = []
             for declaration in tools.declarations:
-                if (
-                    native_patch and declaration["name"] == APPLY_PATCH.name
-                    and "environment_id" not in declaration["parameters"].get("properties", {})
-                ):
+                is_patch = declaration["name"] == APPLY_PATCH.name
+                if is_patch and patch_mode is ResponsesPatchMode.DISABLED:
+                    continue
+                if native_patch and is_patch:
                     declarations.append({"type": "apply_patch"})
                     continue
-                grammar = tools.freeform_grammars.get(declaration["name"]) if freeform else None
+                grammar = tools.freeform_grammars.get(declaration["name"]) if freeform and is_patch else None
                 if grammar is None:
                     function = tools.openai_function(declaration, strict=strict)
                     function = {"type": "function", "strict": False, **function}
                     if (
-                        model.startswith(("gpt-5", "gpt-6", "codex"))
+                        model.supports_tool_output_schema is True
                         and (schema := tools.output_schemas.get(declaration["name"])) is not None
-                        and tools.use(ToolCapability.OUTPUT_SCHEMA)
                     ):
                         function["output_schema"] = schema
                     declarations.append(function)
@@ -205,11 +222,12 @@ class ResponsesAdapter(ModelAdapter):
                         "type": "custom", "name": declaration["name"], "description": declaration["description"],
                         "format": {"type": "grammar", "syntax": "lark", "definition": grammar},
                     })
-            if native_shell and tools.accepts_shell_batch:
+            if native_shell:
                 declarations.append({"type": "shell", "environment": {"type": "local"}})
-            body["tools"] = declarations
-            if request.model_info.supports_parallel_tool_calls is False:
-                body["parallel_tool_calls"] = False
+            if declarations:
+                body["tools"] = declarations
+                if model.supports_parallel_tool_calls is False:
+                    body["parallel_tool_calls"] = False
         if self.instructions:
             body["instructions"] = self.instructions
         if (limit := self.output_limit(request)) is not None:
@@ -231,14 +249,14 @@ class ResponsesAdapter(ModelAdapter):
                 return OutputItemDone(ToolCall(
                     tool_name=EXEC_COMMAND, call_id=call_id, delivery_id=uuid4().hex,
                     payload=ShellBatchPayload(item.get("action")),
-                    continuation_state=NativeItem(self.protocol, request.model_selection, item),
+                    continuation_state=self.capture_native(request, item),
                 ))
             case "apply_patch_call":
                 call_id = required_string(item.get("call_id"), "tool call ID")
                 return OutputItemDone(ToolCall(
                     tool_name=APPLY_PATCH, call_id=call_id, delivery_id=uuid4().hex,
                     payload=PatchOperationPayload(item.get("operation")),
-                    continuation_state=NativeItem(self.protocol, request.model_selection, item),
+                    continuation_state=self.capture_native(request, item),
                 ))
             case "custom_tool_call":
                 text = item.get("input")
@@ -249,7 +267,7 @@ class ResponsesAdapter(ModelAdapter):
                 return OutputItemDone(ToolCall(
                     tool_name=tools.resolve(name), call_id=call_id, delivery_id=uuid4().hex,
                     payload=CustomToolPayload(text),
-                    continuation_state=NativeItem(self.protocol, request.model_selection, item),
+                    continuation_state=self.capture_native(request, item),
                 ))
             case "function_call":
                 arguments = item.get("arguments")
@@ -360,8 +378,10 @@ class ResponsesAdapter(ModelAdapter):
                     response = as_object(event.get("response"), "incomplete Responses response")
                     details = as_object(response.get("incomplete_details") or {}, "incomplete details")
                     reason = details.get("reason", "unknown")
-                    raise ModelAPIError(f"Responses stopped with an incomplete response ({reason})")
+                    raise ModelAPIError(
+                        f"Responses stopped with an incomplete response ({reason})", kind="incomplete", body=event,
+                    )
                 case "response.cancelled" | "response.canceled":
-                    raise ModelAPIError("Responses cancelled the response")
+                    raise ModelAPIError("Responses cancelled the response", kind="remote_cancelled", body=event)
                 case "error":
                     raise api_error(event)

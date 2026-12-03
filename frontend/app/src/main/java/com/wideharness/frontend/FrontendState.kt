@@ -25,8 +25,9 @@ import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.provider.ModelProvider
-import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.modelApiKey
+import me.rerere.ai.provider.modelMetadataScope
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.model.QuickMessage
@@ -290,15 +291,30 @@ internal class FrontendState(
             is ProviderSetting.Claude -> "anthropic_messages"
             else -> return null
         }
+        val scope = apiKeyProvider.modelMetadataScope()
+        val discovered = model.metadataFor(scope)
+        val overrides = model.capabilitiesFor(scope)
+        val abilities = model.abilitiesFor(scope)
+        val tools = ModelAbility.TOOL in abilities
+        val reasoning = ModelAbility.REASONING in abilities
         return BackendModelConfig(
             connectionId = modelKey.connectionId,
             protocol = protocol,
-            apiKey = apiKeyProvider.apiKey.trim(),
+            apiKey = apiKeyProvider.modelApiKey(),
             baseUrl = apiKeyProvider.baseUrl.trim(),
             modelId = modelKey.modelId,
-            reasoningLevel = reasoningLevel.takeIf { ModelAbility.REASONING in model.abilities },
+            reasoningLevel = reasoningLevel.takeIf { reasoning },
             inputModalities = model.inputModalities,
-            contextWindowTokens = ModelRegistry.MODEL_CONTEXT_LENGTH.getData(modelKey.modelId)?.takeIf { it > 0 },
+            contextWindowTokens = model.contextLength?.takeIf { it > 0 },
+            maxInputTokens = discovered?.maxInputTokens,
+            maxOutputTokens = discovered?.maxOutputTokens,
+            capabilities = overrides.copy(
+                supportsToolCalls = tools,
+                supportsReasoning = reasoning,
+                supportsParallelToolCalls = overrides.supportsParallelToolCalls.takeIf { tools },
+            ),
+            headers = apiKeyProvider.customHeaders.filter { it.name.isNotBlank() }
+                .associate { it.name.trim().lowercase() to it.value },
         )
     }
 

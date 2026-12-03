@@ -4,6 +4,7 @@
 
 package me.rerere.ai.provider
 
+import java.security.MessageDigest
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
 
@@ -19,13 +20,79 @@ data class Model(
     val customBodies: List<CustomBody> = emptyList(),
     val tools: Set<BuiltInTools> = emptySet(),
     val providerOverwrite: ProviderSetting? = null,
-    val contextLength: Int = 1_000_000,
+    val contextLength: Int? = null,
+    val discoveredMetadata: DiscoveredModelMetadata? = null,
+    val capabilities: ModelCapabilities = ModelCapabilities(),
+    val capabilityScope: String? = null,
 ) {
     val modelId: String get() = id.modelId
+
+    fun metadataFor(scope: String): DiscoveredModelMetadata? =
+        discoveredMetadata?.takeIf { it.scope == scope }
+
+    fun capabilitiesFor(scope: String): ModelCapabilities =
+        capabilities.takeIf { capabilityScope == scope } ?: ModelCapabilities()
+
+    fun abilitiesFor(scope: String): List<ModelAbility> {
+        val configured = capabilitiesFor(scope)
+        return ModelAbility.entries.filter { ability ->
+            when (ability) {
+                ModelAbility.TOOL -> configured.supportsToolCalls ?: (ability in abilities)
+                ModelAbility.REASONING -> configured.supportsReasoning
+                    ?: metadataFor(scope)?.supportsReasoning ?: (ability in abilities)
+            }
+        }
+    }
 }
 
 @Serializable
 data class ModelKey(val connectionId: String, val modelId: String)
+
+@Serializable
+data class DiscoveredModelMetadata(
+    val scope: String,
+    val maxInputTokens: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val supportsReasoning: Boolean? = null,
+)
+
+@Serializable
+enum class ResponsesPatchMode {
+    @SerialName("function") FUNCTION,
+    @SerialName("custom") CUSTOM,
+    @SerialName("native") NATIVE,
+    @SerialName("disabled") DISABLED,
+}
+
+@Serializable
+data class ModelCapabilities(
+    @SerialName("supports_tool_calls") val supportsToolCalls: Boolean? = null,
+    @SerialName("supports_reasoning") val supportsReasoning: Boolean? = null,
+    @SerialName("supports_parallel_tool_calls") val supportsParallelToolCalls: Boolean? = null,
+    @SerialName("responses_patch_mode") val responsesPatchMode: ResponsesPatchMode = ResponsesPatchMode.FUNCTION,
+    @SerialName("supports_native_shell") val supportsNativeShell: Boolean = false,
+    @SerialName("supports_strict_tool_schemas") val supportsStrictToolSchemas: Boolean = false,
+    @SerialName("supports_tool_output_schema") val supportsToolOutputSchema: Boolean = false,
+    @SerialName("supports_encrypted_reasoning") val supportsEncryptedReasoning: Boolean = false,
+    @SerialName("supports_image_detail_original") val supportsImageDetailOriginal: Boolean = false,
+    @SerialName("reasoning_efforts") val reasoningEfforts: List<String>? = null,
+    @SerialName("default_reasoning_effort") val defaultReasoningEffort: String? = null,
+)
+
+fun ProviderSetting.ApiKey.modelApiKey(): String =
+    apiKey.split(Regex("[\\s,]+")).firstOrNull { it.isNotBlank() }.orEmpty()
+
+fun ProviderSetting.ApiKey.modelMetadataScope(): String {
+    val route = when (this) {
+        is ProviderSetting.OpenAI -> if (useResponseApi) "responses" else "chat_completions"
+        is ProviderSetting.Claude -> "anthropic_messages"
+        is ProviderSetting.Google -> "gemini:$vertexAI:$useInteractionsApi"
+    }
+    val parts = listOf(id.toString(), route, baseUrl.trim().trimEnd('/'), modelApiKey()) +
+        customHeaders.filter { it.name.isNotBlank() }.flatMap { listOf(it.name.trim().lowercase(), it.value) }
+    val bytes = parts.joinToString("") { "${it.length}:$it" }.encodeToByteArray()
+    return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+}
 
 data class ModelProvider(
     val id: String,

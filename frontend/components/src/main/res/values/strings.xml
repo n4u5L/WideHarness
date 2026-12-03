@@ -684,6 +684,13 @@
     <string name="sketch_draw_on_image">Draw on image</string>
     <string name="setting_provider_page_context_length">Context Length</string>
     <string name="setting_provider_page_context_length_custom">Custom</string>
+    <string name="model_native_shell">Native shell</string>
+    <string name="model_encrypted_reasoning">Encrypted reasoning history</string>
+    <string name="model_original_image_detail">Original image detail</string>
+    <string name="model_strict_tools">Strict tool schemas</string>
+    <string name="model_tool_output_schema">Tool output schemas</string>
+    <string name="model_limit_reasoning_efforts">Limit reasoning efforts</string>
+    <string name="model_default_reasoning_effort">Default reasoning effort</string>
     <string name="setting_media_page_asset_storage">Asset Storage</string>
     <string name="setting_display_page_enable_quote_highlight_title">Highlight Quoted Text</string>
     <string name="setting_display_page_enable_quote_highlight_desc">Color text inside quotation marks with the theme color to make character dialogue stand out</string>

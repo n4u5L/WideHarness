@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -13,10 +14,10 @@ from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
-    history_groups, json_text, result_data, result_image, supports_openai_strict_tools, usage_counts, user_text, wire_name,
+    history_groups, json_text, resource_segment, result_data, result_image,
+    usage_counts, user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, api_error
-from ._tool_capabilities import ToolCapability
+from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, api_error
 
 
 _THINKING_TYPE_HOSTS = frozenset({
@@ -106,9 +107,56 @@ class ChatCompletionsAdapter(ModelAdapter):
     default_base_url = "https://api.openai.com/v1"
     api_key_header = "Authorization"
     api_key_prefix = "Bearer "
+    native_resource = "/chat/completions"
+    native_done_sentinel = True
 
     def request_path(self, request: SamplingRequest) -> str:
-        return "/chat/completions"
+        return self.native_resource
+
+    def _completion_path(self, completion_id: str) -> str:
+        return f"{self.native_resource}/{resource_segment(completion_id, 'completion ID')}"
+
+    async def retrieve_native(self, completion_id: str) -> NativeResponse:
+        return await self._native_request("GET", self._completion_path(completion_id))
+
+    async def update_native(self, completion_id: str, payload: JsonObject) -> NativeResponse:
+        return await self._native_request("POST", self._completion_path(completion_id), payload=payload)
+
+    async def delete_native(self, completion_id: str) -> NativeResponse:
+        return await self._native_request("DELETE", self._completion_path(completion_id))
+
+    async def list_native(self, *, query: JsonObject | None = None) -> NativeResponse:
+        return await self._native_request("GET", self.native_resource, query=query)
+
+    async def list_messages_native(self, completion_id: str, *, query: JsonObject | None = None) -> NativeResponse:
+        return await self._native_request("GET", f"{self._completion_path(completion_id)}/messages", query=query)
+
+    async def stream_native(self, payload: JsonObject, *, model: str | None = None) -> AsyncGenerator[NativeEvent, None]:
+        expected = payload.get("n")
+        expected = expected if type(expected) is int and expected > 0 else 1
+        options = payload.get("stream_options")
+        expect_usage = isinstance(options, dict) and options.get("include_usage") is True
+        finished: set[int] = set()
+        has_usage = False
+        async with aclosing(super().stream_native(payload, model=model)) as frames:
+            async for frame in frames:
+                if frame.data is None:
+                    if len(finished) != expected or (expect_usage and not has_usage):
+                        raise ModelAPIError(
+                            "Chat Completions ended without all choices or requested usage",
+                            kind="incomplete", request_id=frame.request_id,
+                        )
+                else:
+                    choices = array(frame.data.get("choices", []), "Chat Completions choices")
+                    has_usage |= frame.data.get("choices") == [] and isinstance(frame.data.get("usage"), dict)
+                    for choice in choices:
+                        choice = as_object(choice, "Chat Completions choice")
+                        index = choice.get("index")
+                        if type(index) is not int or not 0 <= index < expected:
+                            raise ModelAPIError("invalid Chat Completions choice index", request_id=frame.request_id)
+                        if isinstance(choice.get("finish_reason"), str) and choice["finish_reason"]:
+                            finished.add(index)
+                yield frame
 
     def request_body(self, request: SamplingRequest, tools: WireTools) -> JsonObject:
         host = urlsplit(self.base_url).hostname
@@ -159,7 +207,6 @@ class ChatCompletionsAdapter(ModelAdapter):
                 if (image := result_image(output, request)) is not None:
                     detail = "original" if (
                         image.detail == "original" and request.model_info.supports_image_detail_original
-                        and tools.use(ToolCapability.ORIGINAL_DETAIL)
                     ) else "high"
                     images.extend([
                         {"type": "text", "text": f"Image from tool result {call.call_id}: {image.path}"},
@@ -172,10 +219,11 @@ class ChatCompletionsAdapter(ModelAdapter):
             "model": request.model_selection.model_id, "messages": messages,
             "stream": True, "stream_options": {"include_usage": True},
         }
-        body.update(_reasoning_options(host, request.model_selection.model_id, request.turn.reasoning_level))
+        level = request.model_info.resolve_reasoning(request.turn.reasoning_level)
+        body.update(_reasoning_options(host, request.model_selection.model_id, level))
         if tools.declarations:
             # Chat streaming exposes function deltas. Use strict structured inputs when supported.
-            strict = supports_openai_strict_tools(request.model_selection.model_id)
+            strict = request.model_info.supports_strict_tool_schemas is True
             body["tools"] = [
                 {"type": "function", "function": tools.openai_function(declaration, strict=strict)}
                 for declaration in tools.declarations
@@ -197,8 +245,10 @@ class ChatCompletionsAdapter(ModelAdapter):
         calls: dict[int, _Call] = {}
         finish_reason = None
         usage = None
+        received_done = False
         async for event in events:
             if event is None:
+                received_done = True
                 break
             if event.get("error") is not None or event.get("type") == "error":
                 raise api_error(event)
@@ -262,5 +312,5 @@ class ChatCompletionsAdapter(ModelAdapter):
                         yield result
                 elif calls:
                     raise ModelAPIError("Chat Completions stopped with unfinished tool calls")
-        if finish_reason is not None:
+        if received_done and finish_reason is not None:
             yield Completed(end_turn=finish_reason != "tool_calls", usage=usage)

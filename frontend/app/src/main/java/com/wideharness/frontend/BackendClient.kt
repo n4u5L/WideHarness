@@ -26,6 +26,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Modality
+import me.rerere.ai.provider.ModelCapabilities
 import me.rerere.ai.ui.UIMessage
 
 private const val MAX_FRAME = 16 * 1024 * 1024
@@ -39,6 +40,10 @@ internal data class BackendModelConfig(
     val reasoningLevel: ReasoningLevel? = null,
     val inputModalities: List<Modality> = listOf(Modality.TEXT),
     val contextWindowTokens: Int? = null,
+    val maxInputTokens: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val capabilities: ModelCapabilities = ModelCapabilities(),
+    val headers: Map<String, String> = emptyMap(),
 )
 
 internal class BackendClient(private val startWorker: (Boolean) -> Process, private val scope: CoroutineScope) {
@@ -76,6 +81,10 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
                 config.reasoningLevel?.let { put("reasoning_level", it.effort) }
                 put("input_modalities", JsonArray(config.inputModalities.map { JsonPrimitive(it.name.lowercase()) }))
                 config.contextWindowTokens?.let { put("context_window_tokens", it) }
+                config.maxInputTokens?.let { put("max_input_tokens", it) }
+                config.maxOutputTokens?.let { put("max_output_tokens", it) }
+                put("model_capabilities", Json.encodeToJsonElement(ModelCapabilities.serializer(), config.capabilities))
+                if (config.headers.isNotEmpty()) put("headers", JsonObject(config.headers.mapValues { JsonPrimitive(it.value) }))
                 put("title", conversation.title)
                 conversation.reasoningLevel?.let { put("chat_reasoning_level", it.name) }
                 conversation.workspaceId?.let { put("workspace_id", it) }

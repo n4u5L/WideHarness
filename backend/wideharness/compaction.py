@@ -44,7 +44,7 @@ def _budget(request: SamplingRequest, client: ModelClientSession, rejected_limit
     output = client.output_limit(request) if isinstance(client, ModelAdapter) else model.max_output_tokens
     hard = model.max_input_tokens
     if window is not None:
-        if output is None:
+        if output is None or output >= window:
             output = min(4096, max(1, window // 10))
         usable = window - output
         hard = min(hard, usable) if hard is not None else usable
@@ -53,9 +53,9 @@ def _budget(request: SamplingRequest, client: ModelClientSession, rejected_limit
     if hard is not None and hard <= 0:
         raise ContextBudgetError("the model's context window leaves no input budget")
     soft = model.auto_compact_token_limit
-    if soft is not None and hard is not None:
+    if hard is not None:
         trigger = max(1, hard * 9 // 10)
-        soft = min(soft, trigger)
+        soft = trigger if soft is None else min(soft, trigger)
     return _Budget(hard, soft, output)
 
 

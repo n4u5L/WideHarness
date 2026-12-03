@@ -98,6 +98,7 @@ async def _run() -> None:
                             protocol=command["protocol"],
                             api_key=command.get("api_key"),
                             base_url=command.get("base_url"),
+                            headers=command.get("headers"),
                             reasoning_level=command.get("reasoning_level"),
                             display=command.get("message"), title=command.get("title", ""),
                             chat_reasoning_level=command.get("chat_reasoning_level"),
@@ -107,6 +108,7 @@ async def _run() -> None:
                             max_input_tokens=command.get("max_input_tokens"),
                             max_output_tokens=command.get("max_output_tokens"),
                             auto_compact_token_limit=command.get("auto_compact_token_limit"),
+                            model_capabilities=command.get("model_capabilities"),
                         )
                         await send({"reply_to": request_id, "rows": [receipt]})
                     case "turn_status":

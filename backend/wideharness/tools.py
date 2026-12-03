@@ -19,7 +19,7 @@ def tools_for_step(
     model: ModelInfo, policy: ToolPolicy, environments: TurnEnvironmentSnapshot, features: Features,
 ) -> Mapping[ToolName, ToolBinding]:
     tools: dict[ToolName, ToolBinding] = {}
-    if model.supports_tool_calls is False or policy.require_managed_sandbox:
+    if model.supports_tool_calls is not True or policy.require_managed_sandbox:
         return MappingProxyType(tools)
 
     for binding in _local_tools(model, policy, environments, features):

@@ -41,7 +41,7 @@ def _decode_state(state: Any) -> object:
         return None
     kind, data = state
     if kind == "native":
-        return NativeItem(data["protocol"], ModelSelection(**data["model"]), data["value"])
+        return NativeItem(data["protocol"], ModelSelection(**data["model"]), data["value"], data.get("origin"))
     return data
 
 

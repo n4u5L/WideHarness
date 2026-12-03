@@ -2,8 +2,8 @@
 
 import re
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from hashlib import sha256
-from urllib.parse import quote
 from uuid import uuid4
 
 from ..model_client import AssistantMessage, Completed, SamplingEvent, SamplingRequest
@@ -11,22 +11,60 @@ from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
-    history_groups, json_text, result_data, result_image, usage_counts, user_text, wire_name,
+    history_groups, json_text, required_string, resource_segment, result_data, result_image, usage_counts,
+    user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, api_error
-from ._tool_capabilities import ToolCapability
+from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, api_error
 
 
 class GeminiAdapter(ModelAdapter):
     protocol = "gemini"
     default_base_url = "https://generativelanguage.googleapis.com/v1beta"
     api_key_header = "x-goog-api-key"
+    native_stream_flag = False
+    native_stream_query = {"alt": "sse"}
+    native_framed_eof = True
+
+    def _model_path(self, model: str | None) -> str:
+        name = required_string(model, "Gemini model name").removeprefix("models/")
+        return f"/models/{resource_segment(name, 'Gemini model name')}"
+
+    def _native_create_path(self, model: str | None, *, stream: bool) -> str:
+        operation = "streamGenerateContent" if stream else "generateContent"
+        return f"{self._model_path(model)}:{operation}"
 
     def request_path(self, request: SamplingRequest) -> str:
-        name = request.model_selection.model_id.removeprefix("models/")
-        if not name:
-            raise ModelAPIError("Gemini model name is empty")
-        return f"/models/{quote(name, safe='')}:streamGenerateContent?alt=sse"
+        return self._native_create_path(request.model_selection.model_id, stream=True)
+
+    async def count_tokens_native(self, model: str, payload: JsonObject) -> NativeResponse:
+        return await self._native_request("POST", f"{self._model_path(model)}:countTokens", payload=payload)
+
+    async def stream_native(self, payload: JsonObject, *, model: str | None = None) -> AsyncGenerator[NativeEvent, None]:
+        """Drain late metadata before checking candidate or prompt termination."""
+        config = payload.get("generationConfig")
+        expected = config.get("candidateCount") if isinstance(config, dict) else None
+        expected = expected if type(expected) is int and expected > 0 else 1
+        finished: set[int] = set()
+        blocked = False
+        request_id = None
+        async with aclosing(super().stream_native(payload, model=model)) as frames:
+            async for frame in frames:
+                request_id = frame.request_id
+                if frame.data is not None:
+                    feedback = as_object(frame.data.get("promptFeedback") or {}, "Gemini prompt feedback")
+                    reason = feedback.get("blockReason")
+                    blocked |= isinstance(reason, str) and reason not in ("", "BLOCK_REASON_UNSPECIFIED")
+                    for candidate in array(frame.data.get("candidates", []), "Gemini candidates"):
+                        candidate = as_object(candidate, "Gemini candidate")
+                        index = candidate.get("index", 0)
+                        if type(index) is not int or not 0 <= index < expected:
+                            raise ModelAPIError("invalid Gemini candidate index", request_id=request_id)
+                        reason = candidate.get("finishReason")
+                        if isinstance(reason, str) and reason not in ("", "FINISH_REASON_UNSPECIFIED"):
+                            finished.add(index)
+                yield frame
+        if not blocked and len(finished) != expected:
+            raise ModelAPIError("Gemini stream closed before candidate termination", kind="incomplete", request_id=request_id)
 
     def request_body(self, request: SamplingRequest, tools: WireTools) -> JsonObject:
         contents: list[JsonObject] = []
@@ -70,7 +108,7 @@ class GeminiAdapter(ModelAdapter):
                     result: JsonObject = {"name": original["name"], "response": response}
                     if original.get("id") is not None:
                         result["id"] = original["id"]
-                    if image is not None and native_image_results and tools.use(ToolCapability.IMAGE_RESULT):
+                    if image is not None and native_image_results:
                         filename = f"image-{call.call_id}.{image.mime_type.split('/')[-1]}"
                         response["image_content"] = {"$ref": filename}
                         result["parts"] = [{"inlineData": {
@@ -99,22 +137,18 @@ class GeminiAdapter(ModelAdapter):
                     "parametersJsonSchema": declaration["parameters"],
                 }
                 schema = tools.output_schemas.get(declaration["name"])
-                if schema is not None and tools.use(ToolCapability.OUTPUT_SCHEMA):
+                if request.model_info.supports_tool_output_schema is True and schema is not None:
                     function["responseJsonSchema"] = schema
                 declarations.append(function)
             body["tools"] = [{"functionDeclarations": declarations}]
-            if (
-                tools.strict_names
-                and (family is None or (int(family[1]), int(family[2] or 0)) >= (2, 5))
-                and tools.use(ToolCapability.VALIDATED)
-            ):
+            if tools.strict_names and request.model_info.supports_strict_tool_schemas is True:
                 body["toolConfig"] = {"functionCallingConfig": {"mode": "VALIDATED"}}
         if self.instructions:
             body["systemInstruction"] = {"parts": [{"text": self.instructions}]}
         generation: JsonObject = {}
         if (limit := self.output_limit(request)) is not None:
             generation["maxOutputTokens"] = limit
-        level = request.turn.reasoning_level
+        level = request.model_info.resolve_reasoning(request.turn.reasoning_level)
         if level is not None:
             model_id = request.model_selection.model_id.lower()
             uses_thinking_level = re.search(r"\bgemini-[34](?:[.-]|$)", model_id) is not None
@@ -145,7 +179,7 @@ class GeminiAdapter(ModelAdapter):
         usage: JsonObject = {}
         async for event in events:
             if event is None:
-                break
+                raise ModelAPIError("unexpected [DONE] sentinel in Gemini stream")
             if event.get("error") is not None or event.get("type") == "error":
                 raise api_error(event)
             feedback = as_object(event.get("promptFeedback") or {}, "Gemini prompt feedback")
@@ -185,7 +219,7 @@ class GeminiAdapter(ModelAdapter):
                         raise ModelAPIError(f"Gemini stopped with {reason}")
                     finished = True
         if finished:
-            output_tokens = usage.get("candidatesTokenCount", 0)
+            output_tokens = usage.get("candidatesTokenCount")
             thought_tokens = usage.get("thoughtsTokenCount", 0)
             if type(output_tokens) is int and type(thought_tokens) is int:
                 usage["outputTokenCount"] = output_tokens + thought_tokens

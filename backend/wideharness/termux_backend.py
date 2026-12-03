@@ -31,7 +31,7 @@ from .model_client import (
     AssistantMessage, AssistantTextDelta, AssistantTextUpdate, ConversationItem, ModelResponseEnd,
     RetryableSamplingError, ToolOutput, UserMessage,
 )
-from .model_info import InputModality, ModelInfo, ReasoningLevel
+from .model_info import InputModality, ModelInfo, ReasoningEffortPreset, ReasoningLevel, ResponsesPatchMode
 from .session import ModelSelection, Session
 from .thread_manager import ThreadManager
 from .thread_store import ThreadStore
@@ -129,6 +129,38 @@ class _TurnInput:
     max_input_tokens: int | None = None
     max_output_tokens: int | None = None
     auto_compact_token_limit: int | None = None
+    model_capabilities: dict[str, Any] | None = None
+
+    def model_info(self, model_id: str, protocol: str) -> ModelInfo:
+        if self.input_modalities is not None and not isinstance(self.input_modalities, list):
+            raise TypeError("input_modalities must be a list")
+        if self.model_capabilities is not None and not isinstance(self.model_capabilities, dict):
+            raise TypeError("model_capabilities must be an object")
+        options = dict(self.model_capabilities or {})
+        allowed = {
+            "supports_tool_calls", "supports_parallel_tool_calls", "supports_reasoning",
+            "supports_encrypted_reasoning", "supports_image_detail_original", "supports_native_shell",
+            "supports_strict_tool_schemas", "supports_tool_output_schema", "responses_patch_mode",
+            "reasoning_efforts", "default_reasoning_effort",
+        }
+        if options.keys() - allowed:
+            raise ValueError("unknown model capability")
+        patch_mode = ResponsesPatchMode(options.pop("responses_patch_mode", "function"))
+        efforts = options.pop("reasoning_efforts", None)
+        if efforts is not None and not isinstance(efforts, list):
+            raise TypeError("reasoning_efforts must be a list")
+        return ModelInfo(
+            model_id=model_id,
+            supports_apply_patch=(options.get("supports_tool_calls") is True
+                                  and (protocol != "responses" or patch_mode is not ResponsesPatchMode.DISABLED)),
+            responses_patch_mode=patch_mode,
+            input_modalities=(None if self.input_modalities is None
+                              else frozenset(map(InputModality, self.input_modalities))),
+            context_window_tokens=self.context_window_tokens, max_input_tokens=self.max_input_tokens,
+            max_output_tokens=self.max_output_tokens, auto_compact_token_limit=self.auto_compact_token_limit,
+            reasoning_efforts=(None if efforts is None else tuple(ReasoningEffortPreset(effort=effort) for effort in efforts)),
+            **options,
+        )
 
     def fingerprint(self, model: tuple[str, ...] = ()) -> str:
         data = json.dumps((model, asdict(self)), sort_keys=True, ensure_ascii=True, allow_nan=False)
@@ -175,6 +207,7 @@ class TermuxBackend:
             database_path = Path(environment.get("WIDEHARNESS_DATABASE") or
                                  Path(prefix) / "var" / "lib" / "wideharness" / "conversations.sqlite3")
         self._store = ThreadStore(database_path)
+        self._replay_secret = self._store.native_replay_secret()
         self._threads = ThreadManager(self._store, self._review_tool)
         self._approvals: dict[str, tuple[ActionReview, asyncio.Future[bool]]] = {}
         self._running: dict[str, _RunningTurn] = {}
@@ -235,12 +268,14 @@ class TermuxBackend:
         self, *, connection_id: str, protocol: ModelProtocol | str, api_key: str | None = None,
         base_url: str | None = None, instructions: str | None = None,
         max_output_tokens: int | None = None, http_client: httpx.AsyncClient | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         """Register one connection. The caller owns any supplied HTTP client."""
         self._require_open()
         client = create_model_client(
             protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
             instructions=instructions, max_output_tokens=max_output_tokens, http_client=http_client,
+            replay_secret=self._replay_secret, headers=headers,
         )
         previous = self._clients.get(connection_id)
         if not isinstance(previous, ModelAdapter) or not previous.same_configuration(client):
@@ -324,17 +359,21 @@ class TermuxBackend:
 
     def submit_turn(
         self, *, thread_id: str, turn_id: str, connection_id: str, protocol: ModelProtocol | str,
-        model_id: str, api_key: str | None = None, base_url: str | None = None, **options: Any,
+        model_id: str, api_key: str | None = None, base_url: str | None = None,
+        headers: dict[str, str] | None = None, **options: Any,
     ) -> dict[str, Any]:
         """Submit a turn with an explicit connection without changing an active turn."""
         self._require_open()
         submission = _TurnInput(**options)
         selection = ModelSelection(connection_id=connection_id, model_id=model_id)
         protocol = ModelProtocol(protocol)
-        fingerprint = submission.fingerprint((connection_id, protocol.value, model_id, base_url or ""))
+        client = create_model_client(
+            protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
+            replay_secret=self._replay_secret, headers=headers,
+        )
+        fingerprint = submission.fingerprint((model_id, client.replay_origin))
         if (receipt := self._check_submission(thread_id, turn_id, fingerprint)) is not None:
             return receipt
-        client = create_model_client(protocol, connection_id=connection_id, api_key=api_key, base_url=base_url)
         previous = self._clients.get(connection_id)
         if isinstance(previous, ModelAdapter) and previous.same_configuration(client):
             client = previous
@@ -377,17 +416,8 @@ class TermuxBackend:
         if not isinstance(submission.text, str):
             raise ValueError("text must be a string")
         input_modalities = submission.input_modalities
-        if input_modalities is not None and not isinstance(input_modalities, list):
-            raise TypeError("input_modalities must be a list")
         reasoning_level = submission.reasoning_level
-        model = ModelInfo(
-            model_id=selection.model_id,
-            supports_apply_patch=True,
-            supports_image_detail_original=client.supports_original_image_detail(selection.model_id),
-            input_modalities=None if input_modalities is None else frozenset(map(InputModality, input_modalities)),
-            context_window_tokens=submission.context_window_tokens, max_input_tokens=submission.max_input_tokens,
-            max_output_tokens=submission.max_output_tokens, auto_compact_token_limit=submission.auto_compact_token_limit,
-        )
+        model = submission.model_info(selection.model_id, client.protocol)
         turn = TurnContext(
             thread_id=thread_id, session_id=session.session_id, sub_id=turn_id,
             working_directory=session.working_directory, model_selection=selection, model_info=model,

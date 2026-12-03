@@ -1,5 +1,6 @@
 """Anthropic Messages with completed blocks and native thinking replay."""
 
+import re
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -11,11 +12,10 @@ from ..model_client import (
 from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
-    AssistantResponse, ModelAdapter, NativeItem, WireTools, as_object, historic_arguments, history_groups,
+    AssistantResponse, ModelAdapter, WireTools, as_object, historic_arguments, history_groups,
     json_text, result_data, result_image, usage_counts, user_text, wire_name,
 )
-from ._sse import JsonObject, ModelAPIError, api_error, load_json
-from ._tool_capabilities import ToolCapability
+from ._sse import JsonObject, ModelAPIError, NativeResponse, api_error, load_json
 
 
 @dataclass(slots=True)
@@ -67,15 +67,29 @@ class AnthropicMessagesAdapter(ModelAdapter):
     protocol = "anthropic_messages"
     default_base_url = "https://api.anthropic.com/v1"
     api_key_header = "x-api-key"
+    native_resource = "/messages"
+    native_end_events = frozenset({"message_stop"})
+
+    def __init__(self, *, api_version: str = "2023-06-01", **configuration) -> None:
+        if not isinstance(api_version, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", api_version) is None:
+            raise ValueError("Anthropic API version must have YYYY-MM-DD format")
+        super().__init__(**configuration)
+        self.api_version = api_version
 
     def request_headers(self) -> dict[str, str]:
-        return {**super().request_headers(), "anthropic-version": "2023-06-01"}
+        return {"anthropic-version": self.api_version, **super().request_headers()}
 
     def request_path(self, request: SamplingRequest) -> str:
-        return "/messages"
+        return self.native_resource
+
+    async def count_tokens_native(self, payload: JsonObject) -> NativeResponse:
+        return await self._native_request("POST", f"{self.native_resource}/count_tokens", payload=payload)
 
     def output_limit(self, request: SamplingRequest) -> int:
-        return request.max_output_tokens or self.max_output_tokens or min(request.model_info.max_output_tokens or 4096, 4096)
+        limit = super().output_limit(request)
+        if request.max_output_tokens is None and self.max_output_tokens is None:
+            return min(limit or 4096, 4096)
+        return limit or 4096
 
     def request_body(self, request: SamplingRequest, tools: WireTools) -> JsonObject:
         messages: list[JsonObject] = []
@@ -131,7 +145,7 @@ class AnthropicMessagesAdapter(ModelAdapter):
             "model": request.model_selection.model_id, "messages": messages,
             "stream": True, "max_tokens": max_tokens,
         }
-        level = request.turn.reasoning_level
+        level = request.model_info.resolve_reasoning(request.turn.reasoning_level)
         if level is ReasoningLevel.OFF:
             body["thinking"] = {"type": "disabled"}
         elif level is not None:
@@ -145,7 +159,7 @@ class AnthropicMessagesAdapter(ModelAdapter):
                     "name": declaration["name"], "description": declaration["description"],
                     "input_schema": declaration["parameters"],
                 }
-                if declaration["name"] in tools.strict_names and tools.use(ToolCapability.STRICT):
+                if request.model_info.supports_strict_tool_schemas is True and declaration["name"] in tools.strict_names:
                     tool["strict"] = True
                     tool["input_schema"] = {**declaration["parameters"], "additionalProperties": False}
                 declarations.append(tool)
@@ -167,7 +181,7 @@ class AnthropicMessagesAdapter(ModelAdapter):
         usage: JsonObject = {}
         async for event in events:
             if event is None:
-                break
+                raise ModelAPIError("unexpected [DONE] sentinel in Messages stream")
             kind = event.get("type")
             if event.get("error") is not None or kind == "error":
                 raise api_error(event)
@@ -237,8 +251,6 @@ class AnthropicMessagesAdapter(ModelAdapter):
                     )
                 yield Completed(
                     end_turn=stop_reason not in ("tool_use", "pause_turn"), usage=counts,
-                    continuation_state=NativeItem(
-                        self.protocol, request.model_selection, {"stop_reason": stop_reason},
-                    ),
+                    continuation_state=self.capture_native(request, {"stop_reason": stop_reason}),
                 )
                 return

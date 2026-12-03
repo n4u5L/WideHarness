@@ -56,7 +56,6 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.launch
-import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -307,7 +306,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                 onOpenProvider = { navigation.open(Destination.SettingProviderDetail, it.id) },
                                 onSelect = { selected -> state.updateModels { it.copy(chatModelId = selected.id) } })
                         },
-                        reasoningLevel = reasoningLevel.takeIf { model?.abilities?.contains(ModelAbility.REASONING) == true },
+                        reasoningLevel = state.backendModelConfig(reasoningLevel)?.reasoningLevel,
                         onReasoningLevelChange = { state.updateChatReasoningLevel(conversation.id, it) },
                         hazeState = haze,
                         onMoreClick = { moreInput = true },

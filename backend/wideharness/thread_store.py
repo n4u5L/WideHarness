@@ -96,6 +96,10 @@ CREATE TABLE IF NOT EXISTS terminal_ids (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     last_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS native_replay_key (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    secret BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS context_compactions (
     thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
     through_seq INTEGER NOT NULL REFERENCES items(seq) ON DELETE CASCADE,
@@ -131,6 +135,11 @@ class ThreadStore:
 
     def close(self) -> None:
         self._db.close()
+
+    def native_replay_secret(self) -> bytes:
+        with self._db:
+            self._db.execute("INSERT OR IGNORE INTO native_replay_key VALUES (1, randomblob(32))")
+            return self._db.execute("SELECT secret FROM native_replay_key WHERE singleton = 1").fetchone()[0]
 
     def allocate_terminal_id(self) -> int:
         with self._db:

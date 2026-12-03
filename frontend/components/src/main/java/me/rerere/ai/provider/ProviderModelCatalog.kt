@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -31,7 +32,8 @@ class ProviderModelCatalog(private val client: Call.Factory = defaultClient) {
         val endpoint = root.newBuilder().addPathSegment("models").apply {
             if (setting is ProviderSetting.Google) addQueryParameter("pageSize", "100")
         }.build()
-        val apiKey = setting.apiKey.split(apiKeySeparator).firstOrNull { it.isNotBlank() }
+        val apiKey = setting.modelApiKey().ifEmpty { null }
+        val scope = setting.modelMetadataScope()
         val request = Request.Builder().header("Accept", "application/json")
         when (setting) {
             is ProviderSetting.OpenAI -> apiKey?.let { request.header("Authorization", "Bearer $it") }
@@ -55,7 +57,7 @@ class ProviderModelCatalog(private val client: Call.Factory = defaultClient) {
             val page = fetchPage(request.url(url).build())
             val rows = page[if (setting is ProviderSetting.Google) "models" else "data"] as? JsonArray
                 ?: throw IOException("供应商返回了无效的模型列表。")
-            models += rows.mapNotNull { (it as? JsonObject)?.toModel(setting) }
+            models += rows.mapNotNull { (it as? JsonObject)?.toModel(setting, scope) }
             val nextCursor = when (setting) {
                 is ProviderSetting.Google -> page.text("nextPageToken")
                 is ProviderSetting.Claude -> if ((page["has_more"] as? JsonPrimitive)?.booleanOrNull == true) {
@@ -69,7 +71,7 @@ class ProviderModelCatalog(private val client: Call.Factory = defaultClient) {
         throw IOException("供应商返回的模型分页过多。")
     }
 
-    private fun JsonObject.toModel(provider: ProviderSetting.ApiKey): Model? {
+    private fun JsonObject.toModel(provider: ProviderSetting.ApiKey, scope: String): Model? {
         val isGoogle = provider is ProviderSetting.Google
         val id = (if (isGoogle) text("name")?.substringAfter("models/") else text("id"))
             ?.takeIf { it.isNotBlank() } ?: return null
@@ -81,7 +83,14 @@ class ProviderModelCatalog(private val client: Call.Factory = defaultClient) {
             else -> return null
         }
         val name = if (isGoogle) text("displayName") else text("display_name")
-        return Model(id = ModelKey(provider.id.toString(), id), displayName = name ?: id, type = type)
+        val metadata = if (isGoogle) DiscoveredModelMetadata(
+            scope = scope,
+            maxInputTokens = positiveInt("inputTokenLimit"),
+            maxOutputTokens = positiveInt("outputTokenLimit"),
+            supportsReasoning = (get("thinking") as? JsonPrimitive)?.booleanOrNull,
+        ) else null
+        return Model(id = ModelKey(provider.id.toString(), id), displayName = name ?: id, type = type,
+            discoveredMetadata = metadata)
     }
 
     private suspend fun fetchPage(request: Request): JsonObject = suspendCancellableCoroutine { continuation ->
@@ -107,8 +116,10 @@ class ProviderModelCatalog(private val client: Call.Factory = defaultClient) {
     private fun JsonObject.text(key: String): String? =
         (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
+    private fun JsonObject.positiveInt(key: String): Int? =
+        (get(key) as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+
     private companion object {
-        val apiKeySeparator = Regex("[\\s,]+")
         val defaultClient = OkHttpClient.Builder()
             .callTimeout(20, TimeUnit.SECONDS)
             .followRedirects(false)

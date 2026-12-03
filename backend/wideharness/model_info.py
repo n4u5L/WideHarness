@@ -27,6 +27,13 @@ class MultiAgentVersion(Enum):
     V2 = "v2"
 
 
+class ResponsesPatchMode(Enum):
+    FUNCTION = "function"
+    CUSTOM = "custom"
+    NATIVE = "native"
+    DISABLED = "disabled"
+
+
 class ReasoningLevel(Enum):
     """RikkaHub's thinking levels, keyed by their effort value on the frontend pipe."""
 
@@ -113,6 +120,11 @@ class ModelInfo:
     default_reasoning_effort: str | None = None
     shell_type: ConfigShellToolType = ConfigShellToolType.UNIFIED_EXEC
     supports_apply_patch: bool | None = None
+    responses_patch_mode: ResponsesPatchMode = ResponsesPatchMode.FUNCTION
+    supports_native_shell: bool | None = None
+    supports_strict_tool_schemas: bool | None = None
+    supports_tool_output_schema: bool | None = None
+    supports_encrypted_reasoning: bool | None = None
     supports_image_detail_original: bool | None = None
     supports_search_tool: bool | None = None
     multi_agent_version: MultiAgentVersion | None = None
@@ -127,6 +139,8 @@ class ModelInfo:
             raise ValueError("model_id must not be blank")
         if not isinstance(self.shell_type, ConfigShellToolType):
             raise TypeError("shell_type must be a ConfigShellToolType")
+        if not isinstance(self.responses_patch_mode, ResponsesPatchMode):
+            raise TypeError("responses_patch_mode must be a ResponsesPatchMode")
         if self.multi_agent_version is not None and not isinstance(
             self.multi_agent_version, MultiAgentVersion
         ):
@@ -162,6 +176,10 @@ class ModelInfo:
             "supports_reasoning",
             "supports_reasoning_summary",
             "supports_apply_patch",
+            "supports_native_shell",
+            "supports_strict_tool_schemas",
+            "supports_tool_output_schema",
+            "supports_encrypted_reasoning",
             "supports_image_detail_original",
             "supports_search_tool",
             "multi_agent_tools_in_code_mode",
@@ -193,3 +211,17 @@ class ModelInfo:
                 raise ValueError("reasoning_efforts must contain unique effort values")
             if default is not None and default not in efforts:
                 raise ValueError("default_reasoning_effort must be a declared effort")
+
+    def resolve_reasoning(self, requested: ReasoningLevel | None) -> ReasoningLevel | None:
+        if self.supports_reasoning is not True:
+            return None
+        allowed = None if self.reasoning_efforts is None else {preset.effort for preset in self.reasoning_efforts}
+        if requested not in (None, ReasoningLevel.AUTO) and (allowed is None or requested.value in allowed):
+            return requested
+        if self.default_reasoning_effort is not None:
+            return next((level for level in ReasoningLevel if level.value == self.default_reasoning_effort), None)
+        if requested not in (None, ReasoningLevel.AUTO) and allowed:
+            levels = tuple(ReasoningLevel)
+            return next((level for level in reversed(levels[:levels.index(requested)])
+                         if level is not ReasoningLevel.AUTO and level.value in allowed), None)
+        return requested if allowed is None else None
