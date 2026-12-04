@@ -7,6 +7,7 @@ from asyncio import Event
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from enum import Enum
+from threading import Event as ThreadEvent
 from typing import TYPE_CHECKING, Any, Never
 
 from .tool_name import ToolName
@@ -77,6 +78,7 @@ class ToolInvocation:
     call: ToolCall
     admit: Callable[[str | None, str | None, dict[str, Any]], Awaitable[None]]
     check_admission: Callable[[], None]
+    stop_event: ThreadEvent | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -86,6 +88,7 @@ class ToolBinding:
     parallel: bool = False
     requires_native_review: bool = False
     validates_before_admission: bool = False
+    settles_on_stop: bool = False
 
 
 class ToolFailureKind(Enum):
@@ -114,9 +117,10 @@ class RespondToModel(Exception):
 class ToolEffectUnknown(RuntimeError):
     """Execution began, but the effect could not be verified."""
 
-    def __init__(self, message: str, *, may_still_run: bool = True) -> None:
+    def __init__(self, message: str, *, may_still_run: bool = True, result: object | None = None) -> None:
         super().__init__(message)
         self.may_still_run = may_still_run
+        self.result = result
 
 
 def function_arguments(invocation: ToolInvocation, allowed_fields: Collection[str]) -> dict[str, Any]:

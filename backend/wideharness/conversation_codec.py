@@ -70,7 +70,10 @@ def _decode_result(result: list) -> object:
             "tool_cwd": PurePosixPath(data["tool_cwd"]),
         })
     if kind == "shell_batch":
-        return ShellBatchOutput(tuple(ShellCommandResult(**item) for item in data["commands"]))
+        return ShellBatchOutput(
+            tuple(ShellCommandResult(**item) for item in data["commands"]),
+            not_started=data.get("not_started", 0), error=data.get("error"),
+        )
     return data
 
 

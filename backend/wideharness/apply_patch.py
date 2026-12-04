@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
+from typing import TypeVar
 
 from .tool_name import ToolName
 
@@ -23,6 +24,8 @@ _ENVIRONMENT = "*** Environment ID:"
 _MOVE = "*** Move to: "
 _EOF = "*** End of File"
 _LINE_ENDING = re.compile(r"\r\n|\r|\n")
+_V4A_LINE_ENDING = re.compile(r"(\r?\n)")
+_Line = TypeVar("_Line")
 _PUNCTUATION = str.maketrans({
     **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-"),
     **dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
@@ -306,8 +309,8 @@ def _find_replacements(lines: list[str], hunk: _Hunk) -> list[tuple[int, int, li
 
 
 def _merge_lines(
-    original: list[str], replacements: list[tuple[int, int, list[str]]], path: str,
-) -> list[str]:
+    original: list[_Line], replacements: list[tuple[int, int, list[_Line]]], path: str,
+) -> list[_Line]:
     output = []
     cursor = 0
     for start, removed, inserted in replacements:
@@ -325,8 +328,19 @@ def _update(source: str, hunk: _Hunk) -> str:
         newline = hunk.newline
         if "\n" in source:
             newline = "\r\n" if "\r\n" in source else "\n"
-        lines = source.replace("\r\n", "\n").split("\n")
-        return newline.join(_merge_lines(lines, _find_replacements(lines, hunk), hunk.path))
+        parts = _V4A_LINE_ENDING.split(source)
+        lines = parts[::2]
+        original = list(zip(lines, [*parts[1::2], newline], strict=True))
+        replacements = [
+            (start, removed, [(line, newline) for line in inserted])
+            for start, removed, inserted in _find_replacements(lines, hunk)
+        ]
+        updated = _merge_lines(original, replacements, hunk.path)
+        if not updated:
+            return ""
+        # V4A's synthetic trailing line represents a final separator.
+        final_line, _ = updated.pop()
+        return "".join(line + ending for line, ending in updated) + final_line
 
     # Codex patches retain each original line terminator and add one to insertions.
     lines = []
@@ -339,13 +353,19 @@ def _update(source: str, hunk: _Hunk) -> str:
     preferred = endings[0] if endings else hunk.newline
     if start < len(source):
         lines.append(source[start:])
-        endings.append(preferred)
+        endings.append("")
     original = [line + ending for line, ending in zip(lines, endings)]
     replacements = [
         (start, removed, [line + preferred for line in inserted])
         for start, removed, inserted in _find_replacements(lines, hunk)
     ]
     replacements.sort(key=lambda replacement: replacement[0])
+    if endings and not endings[-1] and replacements:
+        location, removed, inserted = replacements[-1]
+        if inserted and location + removed == len(lines):
+            if location == len(lines):
+                original[-1] += preferred
+            inserted[-1] = inserted[-1].removesuffix(preferred)
     return "".join(_merge_lines(original, replacements, hunk.path))
 
 

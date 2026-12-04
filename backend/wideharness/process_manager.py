@@ -77,6 +77,14 @@ class ExecCommandToolOutput:
         return (self.raw_output.total_bytes + 3) // 4
 
 
+class ExecCommandCleanupError(UnifiedExecError):
+    """The command timed out and its output is known, but cleanup failed."""
+
+    def __init__(self, message: str, output: ExecCommandToolOutput) -> None:
+        super().__init__(message)
+        self.output = output
+
+
 @dataclass(slots=True)
 class _ProcessEntry:
     terminal: TerminalSession
@@ -89,13 +97,15 @@ class _ProcessEntry:
 class ShellCommandResult:
     stdout: str = field(repr=False)
     stderr: str = field(repr=False)
-    exit_code: int
+    exit_code: int | None
     timed_out: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class ShellBatchOutput:
     commands: tuple[ShellCommandResult, ...]
+    not_started: int = 0
+    error: str | None = None
 
 
 class UnifiedExecProcessManager:
@@ -106,7 +116,7 @@ class UnifiedExecProcessManager:
         *, allocate_terminal_id: Callable[[], int] | None = None,
     ) -> None:
         self._processes: dict[int, _ProcessEntry] = {}
-        self._starting: dict[int, asyncio.Task[ExecCommandToolOutput]] = {}
+        self._starting: dict[int, tuple[asyncio.Task[ExecCommandToolOutput], asyncio.Event | None]] = {}
         self._executing: dict[int, tuple[UnifiedExecProcess, asyncio.Event | None]] = {}
         self._allocate_terminal_id = allocate_terminal_id
         self._max_write_stdin_yield_time_ms = max(
@@ -141,7 +151,7 @@ class UnifiedExecProcessManager:
         task = asyncio.create_task(self._exec_command_inner(
             prepared, process_id, call_id, turn_token, check_admission,
         ))
-        self._starting[process_id] = task
+        self._starting[process_id] = task, turn_token
         try:
             return await task
         except asyncio.CancelledError:
@@ -169,6 +179,8 @@ class UnifiedExecProcessManager:
         process = await self.open_session_with_prepared_exec_env(prepared)
         self._executing[process_id] = process, turn_token
         retained = False
+        timed_out = False
+        cleanup_error = None
         try:
             if turn_token is not None and turn_token.is_set():
                 await _close_process(process)
@@ -200,15 +212,19 @@ class UnifiedExecProcessManager:
                 retained = True
 
             timed_out = completion_timeout is not None and not process.has_exited
-            exit_code = 124 if timed_out else process.exit_code
+            exit_code = None if timed_out else process.exit_code
         finally:
             try:
                 if not retained:
                     await _close_process(process)
+            except UnifiedExecError as error:
+                if not timed_out:
+                    raise
+                cleanup_error = error
             finally:
                 del self._executing[process_id]
 
-        return _output(
+        output = _output(
             terminal,
             prepared,
             raw_output,
@@ -219,6 +235,9 @@ class UnifiedExecProcessManager:
             timed_out=timed_out,
             stderr=stderr,
         )
+        if cleanup_error is not None:
+            raise ExecCommandCleanupError(str(cleanup_error), output) from cleanup_error
+        return output
 
     async def open_session_with_prepared_exec_env(
         self, prepared: PreparedExecCommand
@@ -355,15 +374,11 @@ class UnifiedExecProcessManager:
 
     def has_unfinished_actions(self, turn_token: asyncio.Event) -> bool:
         """Check command calls that have yet to return a tool result."""
-        return any(
-            token is turn_token and not process.has_exited
-            for process, token in self._executing.values()
-        )
+        return any(token is turn_token for _, token in self._starting.values())
 
     def has_live_actions(self, turn_token: asyncio.Event) -> bool:
         return self.has_unfinished_actions(turn_token) or any(
-            entry.turn_token is turn_token and not entry.terminal._process.has_exited
-            for entry in self._processes.values()
+            entry.turn_token is turn_token for entry in self._processes.values()
         )
 
     async def terminate_turn_processes(self, turn_token: asyncio.Event) -> None:
@@ -383,7 +398,7 @@ class UnifiedExecProcessManager:
                 raise result
 
     async def terminate_all_processes(self) -> None:
-        starting = tuple(self._starting.values())
+        starting = tuple(task for task, _ in self._starting.values())
         entries = tuple(self._processes.values())
         self._processes.clear()
         for task in starting:

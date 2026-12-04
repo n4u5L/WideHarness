@@ -31,7 +31,7 @@ from ..session import ModelSelection
 from ..tool_name import ToolName
 from ..tool_types import (
     CustomToolPayload, FunctionToolPayload, PatchOperationPayload, ShellBatchPayload, ToolCall,
-    ToolSearchPayload, ToolSpecification,
+    ToolFailureKind, ToolSearchPayload, ToolSpecification,
 )
 from ._sse import (
     JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error, load_json, request_json,
@@ -279,7 +279,12 @@ def result_data(output: ToolOutput) -> JsonObject:
     if isinstance(result, ToolCallFailure):
         return {"error": result.message, "kind": result.kind.value}
     if isinstance(result, ShellBatchOutput):
-        return {"commands": [asdict(command) for command in result.commands]}
+        data: JsonObject = {"commands": [asdict(command) for command in result.commands]}
+        if result.not_started:
+            data["not_started"] = result.not_started
+        if result.error is not None:
+            data.update(error=result.error, kind=ToolFailureKind.EFFECT_UNKNOWN.value)
+        return data
     if output.tool_name == APPLY_PATCH and isinstance(result, dict):
         return result
     if isinstance(result, ExecCommandToolOutput):
@@ -301,6 +306,7 @@ def result_data(output: ToolOutput) -> JsonObject:
             projected["exit_code"] = result.exit_code
         if result.timed_out:
             projected["timed_out"] = True
+            projected["kind"] = ToolFailureKind.EFFECT_UNKNOWN.value
         return projected
     try:
         json_text(result)

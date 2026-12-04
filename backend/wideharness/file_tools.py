@@ -143,6 +143,7 @@ def patch_tool(multi_environment: bool) -> ToolBinding:
         ),
         execute=_apply_patch,
         validates_before_admission=True,
+        settles_on_stop=True,
     )
 
 
@@ -188,7 +189,7 @@ async def _apply_patch(invocation: ToolInvocation) -> dict:
         await invocation.admit(environment.selection.environment_id, str(cwd), {
             "patch": asdict(patch), "workspace_roots": list(map(str, workspace_roots or ())),
         })
-        cancelled = Event()
+        cancelled = invocation.stop_event if invocation.stop_event is not None else Event()
         task = get_running_loop().run_in_executor(None, partial(
             apply_patch.apply_patch, patch, Path(cwd),
             cancelled=cancelled, workspace_roots=workspace_roots,
@@ -219,9 +220,7 @@ async def _view_image(
     if not isinstance(path, str) or not path.strip():
         raise RespondToModel("view_image requires a nonempty file path")
     environment = local_environment(invocation, values.get("environment_id"))
-    original = unified_image_budget or (
-        original_detail and detail == "original"
-    )
+    original = unified_image_budget if detail is None else original_detail and detail == "original"
     image_path = Path(environment.selection.cwd) / path
     await invocation.admit(environment.selection.environment_id, str(environment.selection.cwd), {
         "path": str(image_path), "detail": "original" if original else "high",

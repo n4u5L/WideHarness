@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict, dataclass, field
+from threading import Event
 from typing import TYPE_CHECKING
 
 from .action_admission import ActionReview
@@ -26,6 +27,7 @@ class ToolWork:
     task: asyncio.Future[ToolOutput] = field(init=False)
     started: bool = False
     finished_before_stop: bool = False
+    stop_event: Event | None = None
 
 
 class ToolScheduler:
@@ -45,6 +47,8 @@ class ToolScheduler:
         work = ToolWork(call)
         if dispatch and not self._token.is_set():
             binding = self._step.tools.get(call.tool_name)
+            if binding is not None and binding.settles_on_stop:
+                work.stop_event = Event()
             work.task = asyncio.create_task(self._run(work, binding))
             work.task.add_done_callback(_observe_task_error)
         else:
@@ -110,7 +114,10 @@ class ToolScheduler:
                     raise RespondToModel("tool approval was denied", ToolFailureKind.APPROVAL_DENIED)
             task = asyncio.current_task()
             assert task is not None
-            await self._session.action_gate.admit(task, self._token, parallel=binding.parallel)
+            await self._session.action_gate.admit(
+                task, self._token, parallel=binding.parallel,
+                stop=work.stop_event.set if work.stop_event is not None else None,
+            )
             work.started = True
 
         if not binding.validates_before_admission:
@@ -122,7 +129,7 @@ class ToolScheduler:
             )
         result = await binding.execute(ToolInvocation(
             session=self._session, step=self._step, cancellation_token=self._token, call=call,
-            admit=admit, check_admission=check_admission,
+            admit=admit, check_admission=check_admission, stop_event=work.stop_event,
         ))
         if self._token.is_set() and isinstance(result, ExecCommandToolOutput) and result.process_id is not None:
             await self._session.unified_exec_manager.terminate_process(result.process_id)
@@ -141,7 +148,9 @@ def _observe_task_error(task: asyncio.Future[ToolOutput]) -> None:
 def cancel_tool_work(in_flight: list[ToolWork]) -> None:
     for work in in_flight:
         task = work.task
-        if isinstance(task, asyncio.Task) and not work.started and not task.done() and not task.cancelling():
+        if work.started and work.stop_event is not None:
+            work.stop_event.set()
+        elif isinstance(task, asyncio.Task) and not work.started and not task.done() and not task.cancelling():
             task.cancel()
 
 
@@ -161,7 +170,17 @@ async def drain_in_flight(
                 cancelled = True
                 cancel_tool_work(in_flight)
         stopped = aborting or cancelled or cancellation_token.is_set()
-        if stopped and not (work.task.done() and work.finished_before_stop):
+        settles_on_stop = work.started and work.stop_event is not None
+        if stopped and settles_on_stop:
+            assert work.stop_event is not None
+            work.stop_event.set()
+            while not work.task.done():
+                try:
+                    await asyncio.wait((work.task,))
+                except asyncio.CancelledError:
+                    cancelled = True
+                    cancel_tool_work(in_flight)
+        if stopped and not (work.task.done() and (work.finished_before_stop or settles_on_stop)):
             if work.started:
                 result = _failure(
                     work.call, "turn ended before the action's effects were verified", ToolFailureKind.INTERRUPTED,
@@ -178,7 +197,10 @@ async def drain_in_flight(
                 result = _failure(work.call, str(fatal_error), ToolFailureKind.EFFECT_UNKNOWN)
             except ToolEffectUnknown as error:
                 fatal_error = fatal_error or error
-                result = _failure(work.call, str(error), ToolFailureKind.EFFECT_UNKNOWN)
+                result = (
+                    tool_output(work.call, error.result) if error.result is not None
+                    else _failure(work.call, str(error), ToolFailureKind.EFFECT_UNKNOWN)
+                )
             except Exception as error:
                 fatal_error = fatal_error or error
                 result = _failure(

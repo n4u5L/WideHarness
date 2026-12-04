@@ -13,7 +13,9 @@ from typing import Any
 
 from .environment_selection import EnvironmentUnavailableError, TurnEnvironment
 from .exec_process import LocalExecBackend, UnifiedExecError
-from .process_manager import ExecCommandToolOutput, ShellBatchOutput, ShellCommandResult, WriteStdinRequest
+from .process_manager import (
+    ExecCommandCleanupError, ExecCommandToolOutput, ShellBatchOutput, ShellCommandResult, WriteStdinRequest,
+)
 from .shell import LocalShellEnvironment, ShellInvocation
 from .tool_name import ToolName
 from .tool_policy import ToolPolicy
@@ -42,10 +44,11 @@ _COMMAND_OUTPUT_SCHEMA = json.dumps({
             "type": "object",
             "properties": {
                 "stdout": {"type": "string"}, "stderr": {"type": "string"},
-                "exit_code": {"type": "integer"}, "timed_out": {"type": "boolean"},
+                "exit_code": {"type": ["integer", "null"]}, "timed_out": {"type": "boolean"},
             },
             "required": ["stdout", "stderr", "exit_code", "timed_out"], "additionalProperties": False,
         }},
+        "not_started": {"type": "integer", "minimum": 0},
         "error": {"type": "string"},
         "kind": {"type": "string", "description": "Tool failure classification"},
     },
@@ -312,9 +315,11 @@ class ExecCommandHandler:
                 check_admission=invocation.check_admission,
             )
         except UnifiedExecError as error:
-            raise ToolEffectUnknown(f"exec_command could not verify its effects: {error}") from error
-        if result.timed_out:
-            raise ToolEffectUnknown("exec_command timed out after starting; its effects could not be verified")
+            raise ToolEffectUnknown(
+                f"exec_command could not verify its effects: {error}",
+                result=error.output if isinstance(error, ExecCommandCleanupError) else None,
+            ) from error
+        # A one-shot result is available only after the executor closes the process.
         return result
 
     async def _run_shell_batch(self, invocation: ToolInvocation, action: object) -> ShellBatchOutput:
@@ -354,11 +359,11 @@ class ExecCommandHandler:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_ms / 1000
         results = []
-        for prepared in prepared_commands:
+        for index, prepared in enumerate(prepared_commands):
+            not_started = len(prepared_commands) - index - 1
             remaining_ms = math.ceil((deadline - loop.time()) * 1000)
             if remaining_ms <= 0:
-                results.append(ShellCommandResult(stdout="", stderr="", exit_code=124, timed_out=True))
-                continue
+                return ShellBatchOutput(tuple(results), not_started=not_started + 1)
             try:
                 result = await invocation.session.unified_exec_manager.exec_command_to_completion(
                     replace(prepared, split_stderr=True, completion_timeout_ms=remaining_ms),
@@ -366,15 +371,30 @@ class ExecCommandHandler:
                     check_admission=invocation.check_admission,
                 )
             except UnifiedExecError as error:
-                raise ToolEffectUnknown(f"shell batch could not verify its effects: {error}") from error
+                if isinstance(error, ExecCommandCleanupError):
+                    results.append(_shell_command_result(error.output))
+                message = f"shell batch could not verify its effects: {error}"
+                raise ToolEffectUnknown(
+                    message, result=ShellBatchOutput(tuple(results), not_started=not_started, error=message),
+                ) from error
+            if result.exit_code is None and not result.timed_out:
+                message = "a shell batch command finished without a known exit status"
+                raise ToolEffectUnknown(
+                    message, may_still_run=False,
+                    result=ShellBatchOutput(tuple(results), not_started=not_started, error=message),
+                )
+            results.append(_shell_command_result(result))
             if result.timed_out:
-                raise ToolEffectUnknown("a shell batch command timed out after starting; its effects could not be verified")
-            assert result.stderr is not None
-            results.append(ShellCommandResult(
-                stdout=result.raw_output.text, stderr=result.stderr.text,
-                exit_code=result.exit_code if result.exit_code is not None else 1,
-            ))
+                return ShellBatchOutput(tuple(results), not_started=not_started)
         return ShellBatchOutput(tuple(results))
+
+
+def _shell_command_result(result: ExecCommandToolOutput) -> ShellCommandResult:
+    assert result.stderr is not None
+    return ShellCommandResult(
+        stdout=result.raw_output.text, stderr=result.stderr.text,
+        exit_code=result.exit_code, timed_out=result.timed_out,
+    )
 
 
 def _resolve_environment(invocation: ToolInvocation, environment_id: str | None) -> TurnEnvironment:

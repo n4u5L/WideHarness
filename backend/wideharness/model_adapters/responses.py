@@ -10,7 +10,7 @@ from ..model_client import (
     OutputItemDone, SamplingEvent, SamplingRequest, ToolOutput,
 )
 from ..model_info import ReasoningLevel, ResponsesPatchMode
-from ..process_manager import ShellBatchOutput, ShellCommandResult
+from ..process_manager import ShellBatchOutput
 from ..tool_types import CustomToolPayload, PatchOperationPayload, ShellBatchPayload, ToolCall
 from ..unified_exec import EXEC_COMMAND
 from ._common import (
@@ -51,11 +51,11 @@ def _shell_output(call: ToolCall, output: ToolOutput) -> JsonObject:
         limit = None
     remaining = limit
     result = output.result
-    commands = result.commands if isinstance(result, ShellBatchOutput) else (
-        ShellCommandResult(stdout="", stderr=result_data(output).get("error", "Shell batch failed"), exit_code=1),
-    )
+    commands = result.commands if isinstance(result, ShellBatchOutput) else ()
     outputs = []
     for command in commands:
+        if not command.timed_out and command.exit_code is None:
+            break
         stdout, stderr = command.stdout, command.stderr
         if remaining is not None:
             stdout, stderr = stdout[:remaining], stderr[:max(0, remaining - len(stdout))]

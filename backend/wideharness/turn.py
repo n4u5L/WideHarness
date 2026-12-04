@@ -50,7 +50,7 @@ async def run_turn(
         raise asyncio.CancelledError
     except asyncio.CancelledError:
         token.set()
-        session.action_gate.notify_change()
+        session.action_gate.stop_actions(token)
         raise
     finally:
         cancellation.cancel()

@@ -793,7 +793,7 @@ class TermuxBackend:
 
     def _interrupt(self, session: Session, turn: _RunningTurn) -> None:
         turn.cancel.set()
-        session.action_gate.notify_change()
+        session.action_gate.stop_actions(turn.cancel)
         self._schedule_process_cleanup(session, turn)
 
     def _schedule_process_cleanup(self, session: Session, turn: _RunningTurn) -> None:
