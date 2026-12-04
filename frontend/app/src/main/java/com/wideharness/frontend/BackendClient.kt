@@ -5,6 +5,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -103,7 +104,8 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             for (event in events) {
                 onEvent(event)
                 when (event) {
-                    is TermuxTurnEvent.Completed, is TermuxTurnEvent.Cancelled, is TermuxTurnEvent.Failed -> return false
+                    is TermuxTurnEvent.Completed, is TermuxTurnEvent.Cancelled, is TermuxTurnEvent.Failed,
+                    is TermuxTurnEvent.SettlementUnknown -> return false
                     else -> Unit
                 }
             }
@@ -137,6 +139,14 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
     }
 
     suspend fun readConversation(threadId: String): List<JsonObject> = buildListFrom("read_conversation", threadId)
+
+    suspend fun turnOutcome(threadId: String, turnId: String): TermuxTurnEvent? {
+        var outcome: TermuxTurnEvent? = null
+        conversationRequest("turn_status", threadId, fields = { put("turn_id", turnId) }) { row ->
+            if (row.string("event") != null) outcome = TermuxTurnEvent.decode(row.toString())
+        }
+        return outcome
+    }
 
     suspend fun findMessages(query: String?): List<JsonObject> {
         val rows = mutableListOf<JsonObject>()
@@ -235,10 +245,12 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
     private suspend fun connect(reinstallDependencies: Boolean = false): PipeWorker = connectLock.withLock {
         val existing = synchronized(lifecycleLock) {
             check(!closed)
-            worker?.takeUnless { it.isClosed }
+            worker
         }
         if (reinstallDependencies) existing?.close(IOException("正在重新安装后端依赖"))
-        val connection = existing?.takeUnless { reinstallDependencies } ?: withContext(Dispatchers.IO) {
+        val connection = existing?.takeUnless { it.isClosed } ?: withContext(Dispatchers.IO) {
+            existing?.awaitExit()
+            synchronized(lifecycleLock) { check(!closed) }
             val connection = PipeWorker(startWorker(reinstallDependencies))
             synchronized(lifecycleLock) {
                 if (closed) {
@@ -272,6 +284,10 @@ private class PipeWorker(private val process: Process) {
     val isClosed: Boolean get() = synchronized(lock) { failure != null }
 
     suspend fun awaitReady() = ready.await()
+
+    fun awaitExit() {
+        if (!process.waitFor(5, TimeUnit.SECONDS)) throw IOException("旧 Termux 后端进程尚未退出")
+    }
 
     fun subscribe(turnId: String): Channel<TermuxTurnEvent> = synchronized(lock) {
         failure?.let { throw it }

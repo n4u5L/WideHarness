@@ -209,12 +209,30 @@ class TermuxBackend:
         if database_path is None:
             database_path = Path(environment.get("WIDEHARNESS_DATABASE") or
                                  Path(prefix) / "var" / "lib" / "wideharness" / "conversations.sqlite3")
-        self._store = ThreadStore(database_path)
-        self._replay_secret = self._store.native_replay_secret()
-        self._threads = ThreadManager(self._store, self._review_tool)
+        from fcntl import LOCK_EX, LOCK_NB, flock
+
+        database_path = database_path.resolve()
+        database_path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the same lock file across worker restarts so contenders share its inode.
+        self._database_lock = database_path.with_name(database_path.name + ".owner.lock").open("ab")
+        try:
+            try:
+                flock(self._database_lock, LOCK_EX | LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError("对话数据库仍由另一个后端进程使用") from error
+            self._store = ThreadStore(database_path)
+            try:
+                self._replay_secret = self._store.native_replay_secret()
+                self._threads = ThreadManager(self._store, self._review_tool)
+            except BaseException:
+                self._store.close()
+                raise
+        except BaseException:
+            self._database_lock.close()
+            raise
         self._approvals: dict[str, tuple[ActionReview, asyncio.Future[bool]]] = {}
         self._running: dict[str, _RunningTurn] = {}
-        self._storage_failures: dict[tuple[str, str], dict[str, Any]] = {}
+        self._pending_settlements: dict[str, tuple[str, dict[str, Any]]] = {}
         self._deleting: dict[str, asyncio.Task[None]] = {}
         self._closing: asyncio.Task[None] | None = None
         self._operations: dict[str, Callable[..., Awaitable[dict[str, Any] | None] | dict[str, Any] | None]] = {
@@ -225,6 +243,7 @@ class TermuxBackend:
             "submit_turn": self.submit_turn,
             "turn_status": self.turn_status,
             "steer_turn": self.steer_turn,
+            "queue_turn_input": self.queue_turn_input,
             "cancel_turn": self.cancel_turn,
             "resolve_tool_approval": self.resolve_tool_approval,
             "next_event": self._events.get,
@@ -311,7 +330,7 @@ class TermuxBackend:
             return session
         stored = self._store.thread(thread_id)
         if stored is not None:
-            self._store.recover_thread(thread_id)
+            self._recover_thread(thread_id)
             if cwd is None:
                 cwd = stored["cwd"]
             if stored["shell_tools"] is not None:
@@ -410,6 +429,8 @@ class TermuxBackend:
             return {**self.turn_status(thread_id=thread_id, turn_id=turn_id), "replayed": True}
         if thread_id in self._running:
             raise TurnSubmissionError("thread_busy", "thread already has an active turn")
+        if not self._retry_settlement(thread_id):
+            raise TurnSubmissionError("conversation_storage", "上一轮的数据库结算尚未确认")
         return None
 
     def _start_turn(
@@ -459,16 +480,15 @@ class TermuxBackend:
 
     def turn_status(self, *, thread_id: str, turn_id: str) -> dict[str, Any]:
         self._require_open()
-        key = thread_id, turn_id
-        outcome = self._storage_failures.get(key)
-        if outcome is None:
-            record = self._store.turn(*key)
-            if record is None:
-                raise ValueError("unknown turn ID on this thread")
-            _, outcome = record
-            if outcome is None and thread_id not in self._running:
-                self._store.recover_thread(thread_id)
-                _, outcome = self._store.turn(*key)
+        record = self._store.turn(thread_id, turn_id)
+        if record is None:
+            raise ValueError("unknown turn ID on this thread")
+        _, outcome = record
+        if outcome is None and thread_id not in self._running:
+            self._recover_thread(thread_id)
+            _, outcome = self._store.turn(thread_id, turn_id)
+            if outcome is None:
+                return self._settlement_unknown(thread_id, turn_id)
         state = "running" if outcome is None else {
             "turn_completed": "succeeded", "turn_failed": "failed", "turn_cancelled": "interrupted",
         }[outcome["event"]]
@@ -561,8 +581,10 @@ class TermuxBackend:
 
     def read_conversation(self, thread_id: str) -> Iterator[dict[str, Any]]:
         self._require_open()
-        if thread_id not in self._running and not any(key[0] == thread_id for key in self._storage_failures):
-            self._store.recover_thread(thread_id)
+        if thread_id not in self._running:
+            conflicts = self._recover_thread(thread_id)
+            if conflicts:
+                yield {"recovery_warning": {"code": "pending_input_conflict", "message_ids": conflicts}}
         for message in self._store.messages(thread_id):
             yield {"message": {key: message[key] for key in ("id", "role", "display", "favorite", "created_at")}}
             saved = message["display"] is not None
@@ -626,9 +648,7 @@ class TermuxBackend:
             if session is not None:
                 await session.unified_exec_manager.terminate_all_processes()
             self._store.delete_thread(thread_id)
-            for key in tuple(self._storage_failures):
-                if key[0] == thread_id:
-                    del self._storage_failures[key]
+            self._pending_settlements.pop(thread_id, None)
         finally:
             del self._deleting[thread_id]
 
@@ -704,8 +724,11 @@ class TermuxBackend:
                     raise result
         finally:
             self._clients.clear()
-            self._store.close()
-            self._events._finish()
+            try:
+                self._store.close()
+            finally:
+                self._database_lock.close()
+                self._events._finish()
 
     async def _run(
         self, session: Session, turn: TurnContext,
@@ -724,6 +747,8 @@ class TermuxBackend:
             outcome = {"event": "turn_cancelled"}
         except ModelAPIError as error:
             outcome = {"event": "turn_failed", "error": "model_api", "status": error.status, "code": error.code}
+            if error.outcome_unknown:
+                outcome["outcome_unknown"] = True
         except RetryableSamplingError:
             outcome = {"event": "turn_failed", "error": "model_transport"}
         except Exception as error:
@@ -781,14 +806,49 @@ class TermuxBackend:
         session.action_gate.track(turn.cleanup, unsettled)
 
     def _settle_turn(self, turn: TurnContext, outcome: dict[str, Any]) -> None:
-        key = turn.thread_id, turn.sub_id
+        thread_id, turn_id = turn.thread_id, turn.sub_id
+        confirmed = self._persist_outcome(thread_id, turn_id, outcome)
+        if confirmed is None:
+            self._pending_settlements[thread_id] = (turn_id, outcome)
+            self._events._publish(self._settlement_unknown(thread_id, turn_id))
+        else:
+            self._events._publish({"thread_id": thread_id, "turn_id": turn_id, **confirmed})
+
+    def _persist_outcome(self, thread_id: str, turn_id: str, outcome: dict[str, Any]) -> dict[str, Any] | None:
         try:
-            if not self._store.finish_turn(*key, outcome):
-                return
+            if self._store.finish_turn(thread_id, turn_id, outcome):
+                return outcome
         except sqlite3.Error:
-            _LOG.error("Failed to settle turn %r in SQLite", turn.sub_id)
-            self._storage_failures.setdefault(key, outcome)
-        self._events._publish({"thread_id": turn.thread_id, "turn_id": turn.sub_id, **outcome})
+            _LOG.error("Failed to settle turn %r in SQLite", turn_id)
+        try:
+            record = self._store.turn(thread_id, turn_id)
+        except sqlite3.Error:
+            return None
+        return record[1] if record is not None else None
+
+    def _retry_settlement(self, thread_id: str) -> bool:
+        pending = self._pending_settlements.get(thread_id)
+        if pending is None:
+            return True
+        turn_id, outcome = pending
+        try:
+            record = self._store.turn(thread_id, turn_id)
+        except sqlite3.Error:
+            return False
+        if record is None or (record[1] is None and self._persist_outcome(thread_id, turn_id, outcome) is None):
+            return False
+        del self._pending_settlements[thread_id]
+        return True
+
+    def _recover_thread(self, thread_id: str) -> list[str]:
+        if not self._retry_settlement(thread_id):
+            return []
+        return self._store.recover_thread(thread_id)
+
+    @staticmethod
+    def _settlement_unknown(thread_id: str, turn_id: str) -> dict[str, Any]:
+        return {"thread_id": thread_id, "turn_id": turn_id, "state": "unknown",
+                "event": "turn_settlement_unknown", "error": "conversation_storage"}
 
     def _publish(self, event: str, thread_id: str, turn_id: str, **fields: Any) -> None:
         self._events._publish({

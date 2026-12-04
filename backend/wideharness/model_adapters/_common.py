@@ -22,7 +22,7 @@ from ..exec_process import HeadTailBuffer
 from ..file_tools import ImageToolResult
 from ..model_client import (
     AssistantMessage, AssistantPhase, Completed, ConversationItem, ModelContinuation,
-    ModelOutputItem, ModelResponseEnd, OutputItemDone, SamplingEvent, SamplingRequest,
+    ModelOutputItem, ModelResponseEnd, OutputItemDone, RetryableSamplingError, SamplingEvent, SamplingRequest,
     SamplingUsage, ToolCallFailure, ToolOutput, TurnInterrupted, UserMessage,
 )
 from ..process_manager import ExecCommandToolOutput, ShellBatchOutput
@@ -480,11 +480,16 @@ class ModelAdapter(ABC):
                 client, self.base_url + path, self.request_headers(), payload, params=self.native_stream_query,
                 require_framed_eof=self.native_framed_eof, timing=timing,
             )
-            async with aclosing(events), aclosing(self.decode(request, tools, events, timing)) as decoded:
-                async for event in decoded:
-                    yield event
-                    if isinstance(event, Completed):
-                        return
+            try:
+                async with aclosing(events), aclosing(self.decode(request, tools, events, timing)) as decoded:
+                    async for event in decoded:
+                        yield event
+                        if isinstance(event, Completed):
+                            return
+            except ModelAPIError as error:
+                if error.retryable_before_send:
+                    raise RetryableSamplingError(str(error)) from error
+                raise
         raise ModelAPIError("model stream closed before completion", kind="incomplete")
 
     def native(self, item: ModelOutputItem, request: SamplingRequest) -> JsonObject | None:

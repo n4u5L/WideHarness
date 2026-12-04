@@ -2,6 +2,8 @@
 
 import json
 import re
+import socket
+import ssl
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
@@ -85,7 +87,7 @@ class ModelAPIError(RuntimeError):
         self, message: str, *, code: str | None = None, status: int | None = None, param: str | None = None,
         validation_issues: tuple[tuple[str, str, str], ...] = (),
         kind: str = "invalid_response", request_id: str | None = None,
-        body: JsonObject | None = None, outcome_unknown: bool = False,
+        body: JsonObject | None = None, outcome_unknown: bool = False, retryable_before_send: bool = False,
     ):
         super().__init__(message)
         self.code = code
@@ -95,7 +97,8 @@ class ModelAPIError(RuntimeError):
         self.kind = kind
         self.request_id = request_id
         self.body = body
-        self.outcome_unknown = outcome_unknown
+        self.outcome_unknown = outcome_unknown or kind == "incomplete"
+        self.retryable_before_send = retryable_before_send
 
     @property
     def context_window_exceeded(self) -> bool:
@@ -159,6 +162,18 @@ def _request_id(response: httpx.Response) -> str | None:
     )
 
 
+def _transient_connect_failure(error: BaseException) -> bool:
+    # HTTPX and httpcore chain the original socket or TLS exception.
+    cause: BaseException | None = error
+    while cause is not None:
+        if isinstance(cause, ssl.SSLError):
+            return False
+        if isinstance(cause, socket.gaierror):
+            return cause.errno == socket.EAI_AGAIN
+        cause = cause.__cause__
+    return True
+
+
 @asynccontextmanager
 async def _open_response(
     client: httpx.AsyncClient, method: str, url: str, headers: dict[str, str],
@@ -188,6 +203,7 @@ async def _open_response(
             f"model transport interrupted ({type(error).__name__})", kind="transport",
             request_id=_request_id(response) if response is not None else None,
             outcome_unknown=not before_send,
+            retryable_before_send=before_send and _transient_connect_failure(error),
         ) from error
 
 

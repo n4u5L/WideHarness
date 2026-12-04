@@ -19,8 +19,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.GenerationStats
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ModelAbility
@@ -63,6 +65,7 @@ internal class FrontendState(
         val pending = mutableStateListOf<String>()
         val responseRevisions = mutableSetOf<Long>()
         var needsRecovery = false
+        var needsOutcomeCheck = false
         var assistant = AssistantDraft(id)
             private set
 
@@ -373,11 +376,28 @@ internal class FrontendState(
                 backendConnected = false
                 backendErrors[conversationId] = error.message ?: "无法连接后端"
                 turn.needsRecovery = true
+                turn.needsOutcomeCheck = true
             } finally {
                 releaseAdmissionLock()
                 try {
                     if (turn.needsRecovery) {
-                        conversationLock.withLock { loadStoredMessages(conversationId, recovery = conversation) }
+                        conversationLock.withLock {
+                            if (turn.needsOutcomeCheck) {
+                                try {
+                                    backendClient.turnOutcome(conversationId, turn.id)?.let { event ->
+                                        if (event is TermuxTurnEvent.Completed) backendErrors.remove(conversationId)
+                                        handleBackendEvent(conversationId, turn, event)
+                                    }
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    if (conversationId !in backendErrors) {
+                                        backendErrors[conversationId] = error.message ?: "无法确认后端轮次状态"
+                                    }
+                                }
+                            }
+                            loadStoredMessages(conversationId, recovery = conversation)
+                        }
                     }
                 } catch (error: CancellationException) {
                     throw error
@@ -495,7 +515,13 @@ internal class FrontendState(
             is TermuxTurnEvent.Failed -> {
                 turn.needsRecovery = true
                 draft.clearDrafts()
-                backendErrors[conversationId] = event.error
+                backendErrors[conversationId] = if (event.outcomeUnknown) "模型请求结果未知 (${event.error})" else event.error
+            }
+            is TermuxTurnEvent.SettlementUnknown -> {
+                turn.needsRecovery = true
+                turn.needsOutcomeCheck = true
+                draft.clearDrafts()
+                backendErrors[conversationId] = "数据库写入失败，轮次结果尚未确认"
             }
             is TermuxTurnEvent.Cancelled -> {
                 turn.needsRecovery = true
@@ -618,7 +644,11 @@ internal class FrontendState(
 
         for (row in rows) {
             val next = row["message"] as? JsonObject
-            if (next != null) {
+            val warning = row["recovery_warning"] as? JsonObject
+            if (warning?.string("code") == "pending_input_conflict") {
+                val ids = (warning["message_ids"] as? JsonArray).orEmpty().joinToString { it.jsonPrimitive.content }
+                backendErrors[id] = listOfNotNull(backendErrors[id], "历史追加消息 ID 冲突，无法恢复：$ids").joinToString("\n")
+            } else if (next != null) {
                 finishMessage()
                 header = next
                 stats = null

@@ -234,6 +234,8 @@ class Session:
             return False
         if message.message_id is None:
             message = replace(message, message_id=uuid4().hex)
+        if message.message_id == turn.assistant_id:
+            raise ValueError("message ID belongs to the active assistant message")
         if self._store.queue_input(self.thread_id, sub_id, message):
             turn.queue_input(message)
         return True

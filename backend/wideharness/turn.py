@@ -99,8 +99,9 @@ async def _run_turn(
                 if not result.needs_follow_up and not active_turn.input_ready.is_set():
                     if cancellation_token.is_set():
                         raise asyncio.CancelledError
-                    if session.unified_exec_manager.has_live_actions(cancellation_token):
-                        raise UnfinishedToolActions("the model finished while a tool process was still running")
+                    # Resumable commands have returned a recorded session ID by this point.
+                    if session.unified_exec_manager.has_unfinished_actions(cancellation_token):
+                        raise UnfinishedToolActions("the model finished before a command returned its tool result")
                     answer = result.last_agent_message
                     if answer is None or not answer.strip():
                         raise NoTurnResult("the model finished without a final answer")

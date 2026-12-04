@@ -155,6 +155,14 @@ sealed interface TermuxTurnEvent {
         val error: String,
         val status: Int? = null,
         val code: String? = null,
+        @SerialName("outcome_unknown") val outcomeUnknown: Boolean = false,
+    ) : TermuxTurnEvent
+
+    @Serializable
+    @SerialName("turn_settlement_unknown")
+    data class SettlementUnknown(
+        @SerialName("thread_id") override val threadId: String,
+        @SerialName("turn_id") override val turnId: String,
     ) : TermuxTurnEvent
 
     companion object {

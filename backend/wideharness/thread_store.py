@@ -250,12 +250,13 @@ class ThreadStore:
     ) -> None:
         with self._db:
             self._ensure_thread(thread_id, workspace_id)
+            self._recover_pending_inputs(thread_id)
             if self._db.execute(
-                """SELECT 1 FROM messages WHERE thread_id = ? AND id = ?
-                   UNION ALL SELECT 1 FROM pending_inputs WHERE thread_id = ? AND message_id = ?""",
-                (thread_id, turn_id, thread_id, turn_id),
+                """SELECT 1 FROM messages WHERE thread_id = ? AND id IN (?, ?)
+                   UNION ALL SELECT 1 FROM pending_inputs WHERE thread_id = ? AND message_id IN (?, ?)""",
+                (thread_id, turn_id, user_input.message_id, thread_id, turn_id, user_input.message_id),
             ).fetchone() is not None:
-                raise ValueError("turn ID already identifies a message")
+                raise ValueError("turn or user message ID already identifies a message")
             self._db.execute(
                 """UPDATE threads SET title = CASE WHEN title = '' THEN ? ELSE title END,
                    reasoning_level = coalesce(?, reasoning_level), cwd = ?, session_id = ?, shell_tools = ?
@@ -282,12 +283,17 @@ class ThreadStore:
         display = _json(message.display) if message.display is not None else None
         with self._db:
             existing = self._db.execute(
-                """SELECT turn_id, search_text, display FROM messages WHERE thread_id = ? AND id = ? AND role = 'user'
-                   UNION ALL SELECT turn_id, text, display FROM pending_inputs WHERE thread_id = ? AND message_id = ?""",
+                """SELECT role, turn_id, search_text, display FROM messages WHERE thread_id = ? AND id = ?
+                   UNION ALL SELECT 'user', turn_id, text, display FROM pending_inputs
+                   WHERE thread_id = ? AND message_id = ?""",
                 (thread_id, message.message_id, thread_id, message.message_id),
-            ).fetchone()
-            if existing is not None:
-                if tuple(existing) != (turn_id, message.text, display):
+            ).fetchall()
+            if existing:
+                if any(
+                    (role, owner, text) != ("user", turn_id, message.text)
+                    or (saved != display and (json.loads(saved) if saved is not None else None) != message.display)
+                    for role, owner, text, saved in existing
+                ):
                     raise ValueError("message ID was reused with different input")
                 return False
             self._db.execute(
@@ -350,34 +356,46 @@ class ThreadStore:
             )
             if updated.rowcount != 1:
                 return False
-            if outcome["event"] == "turn_cancelled" and self._db.execute(
-                """SELECT 1 FROM items JOIN messages ON items.message_seq = messages.seq
-                   WHERE messages.thread_id = ? AND messages.turn_id = ? AND items.kind = 'interrupted'""",
-                (thread_id, turn_id),
-            ).fetchone() is None:
-                message_seq = self._ensure_message(thread_id, turn_id, turn_id, "assistant")
-                self._insert_item(thread_id, message_seq, TurnInterrupted())
+            if outcome["event"] == "turn_cancelled":
+                self._record_interruption(thread_id, turn_id)
             return True
 
-    def recover_thread(self, thread_id: str) -> None:
-        """Settle the tail of a cold-resumed thread before starting its next turn."""
+    def _record_interruption(self, thread_id: str, turn_id: str) -> None:
+        if self._db.execute(
+            """SELECT 1 FROM items JOIN messages ON items.message_seq = messages.seq
+               WHERE messages.thread_id = ? AND messages.turn_id = ? AND items.kind = 'interrupted' LIMIT 1""",
+            (thread_id, turn_id),
+        ).fetchone() is None:
+            message_seq = self._ensure_message(thread_id, turn_id, turn_id, "assistant")
+            self._insert_item(thread_id, message_seq, TurnInterrupted())
+
+    def recover_thread(self, thread_id: str) -> list[str]:
+        """Settle cold turns and return IDs of retained, conflicting inputs."""
         with self._db:
             self._close_unfinished_turns(thread_id, "worker_exit")
+            return self._recover_pending_inputs(thread_id)
+
+    def _recover_pending_inputs(self, thread_id: str) -> list[str]:
+        conflicts = []
+        for seq, turn_id, message_id, text, display, existing in self._db.execute(
+            """SELECT pending.seq, pending.turn_id, pending.message_id, pending.text, pending.display, messages.seq
+               FROM pending_inputs AS pending LEFT JOIN messages
+               ON messages.thread_id = pending.thread_id AND messages.id = pending.message_id
+               WHERE pending.thread_id = ? ORDER BY pending.seq""", (thread_id,),
+        ).fetchall():
+            if existing is not None:
+                conflicts.append(message_id)
+                continue
+            self._insert_user_message(thread_id, turn_id, UserMessage(text, message_id), display)
+            self._db.execute("DELETE FROM pending_inputs WHERE seq = ?", (seq,))
+        return conflicts
 
     def _close_unfinished_turns(self, thread_id: str, reason: str) -> None:
         turns = self._db.execute(
             "SELECT id FROM turns WHERE thread_id = ? AND finished_at IS NULL ORDER BY rowid", (thread_id,),
         ).fetchall()
         for (turn_id,) in turns:
-            message_seq = self._ensure_message(thread_id, turn_id, turn_id, "assistant")
-            self._insert_item(thread_id, message_seq, TurnInterrupted())
-            for pending in self._db.execute(
-                "SELECT message_id, text, display FROM pending_inputs WHERE thread_id = ? AND turn_id = ? ORDER BY seq",
-                (thread_id, turn_id),
-            ).fetchall():
-                self._insert_user_message(thread_id, turn_id, UserMessage(pending["text"], pending["message_id"]),
-                                          pending["display"])
-            self._db.execute("DELETE FROM pending_inputs WHERE thread_id = ? AND turn_id = ?", (thread_id, turn_id))
+            self._record_interruption(thread_id, turn_id)
             self._db.execute(
                 "UPDATE turns SET finished_at = ?, outcome = ? WHERE thread_id = ? AND id = ?",
                 (_timestamp(), _json({"event": "turn_cancelled", "reason": reason}), thread_id, turn_id),

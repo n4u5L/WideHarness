@@ -353,13 +353,17 @@ class UnifiedExecProcessManager:
         await self._release_process(entry)
         return True
 
-    def has_live_actions(self, turn_token: asyncio.Event) -> bool:
+    def has_unfinished_actions(self, turn_token: asyncio.Event) -> bool:
+        """Check command calls that have yet to return a tool result."""
         return any(
-            entry.turn_token is turn_token and not entry.terminal._process.has_exited
-            for entry in self._processes.values()
-        ) or any(
             token is turn_token and not process.has_exited
             for process, token in self._executing.values()
+        )
+
+    def has_live_actions(self, turn_token: asyncio.Event) -> bool:
+        return self.has_unfinished_actions(turn_token) or any(
+            entry.turn_token is turn_token and not entry.terminal._process.has_exited
+            for entry in self._processes.values()
         )
 
     async def terminate_turn_processes(self, turn_token: asyncio.Event) -> None:
