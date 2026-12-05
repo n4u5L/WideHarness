@@ -11,6 +11,7 @@ import android.util.AtomicFile;
 import com.termux.BuildConfig;
 import com.termux.shared.termux.TermuxConstants;
 import com.termux.shared.termux.shell.command.environment.TermuxShellEnvironment;
+import com.wideharness.frontend.BackendStartupException;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -23,6 +24,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -31,12 +33,14 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -44,10 +48,13 @@ import java.util.zip.ZipInputStream;
 final class WideHarnessBackendLauncher {
     private static final String ASSET_DIR = "wideharness_backend/";
     private static final String RUNTIME = "runtime-";
+    private static final int CHECK_OUTPUT_LIMIT = 8192;
+    private static final long CHECK_TIMEOUT_SECONDS = 90;
     private static final File DEV_NULL = new File("/dev/null");
-    private static final Map<File, Set<Process>> runtimesInUse = new HashMap<>();
+    private static Process previousWorker;
 
     static synchronized Process start(Context context, boolean reinstallDependencies) throws IOException {
+        awaitPreviousWorker();
         JSONObject manifest;
         try (InputStream input = context.getAssets().open(ASSET_DIR + "manifest.json")) {
             manifest = new JSONObject(readText(input));
@@ -61,24 +68,29 @@ final class WideHarnessBackendLauncher {
             throw new IOException("Termux 初始化失败：" + error.getMessage(), error);
         }
 
+        boolean canReinstall = reinstallDependencies;
         try {
             File appData = context.getNoBackupFilesDir();
             File root = new File(appData, "wideharness-runtime").getCanonicalFile();
             Files.createDirectories(root.toPath());
             AtomicFile active = new AtomicFile(new File(root, "active"));
             String[] installed = null;
+            canReinstall = true;
             try {
                 installed = readActive(active);
-                removeUnusedRuntimes(root, installed == null ? null : new File(root, installed[1]));
             } catch (IOException error) {
                 if (!reinstallDependencies) throw error;
             }
+            canReinstall = reinstallDependencies;
             String version = manifest.getString("sha256");
             File previous = installed == null ? null : new File(root, installed[1]);
+            removeUnusedRuntimes(root, previous);
             File runtime;
             if (!reinstallDependencies && installed != null && version.equals(installed[0])) {
                 runtime = previous;
+                canReinstall = true;
                 validateRuntime(runtime, manifest.getJSONObject("files"));
+                canReinstall = false;
             } else {
                 runtime = Files.createTempDirectory(root.toPath(), RUNTIME).toFile();
                 try {
@@ -93,11 +105,24 @@ final class WideHarnessBackendLauncher {
 
             Process process = runtimeCommand(context, runtime, manifest, "-m", "wideharness.termux_worker")
                 .redirectError(DEV_NULL).start();
-            runtimesInUse.computeIfAbsent(runtime, unused -> new HashSet<>()).add(process);
+            previousWorker = process;
             removeUnusedRuntimes(root, runtime);
             return process;
-        } catch (IOException | JSONException | ErrnoException | java.io.UncheckedIOException error) {
-            throw new IOException("离线后端准备失败：" + error.getMessage(), error);
+        } catch (IOException | JSONException | ErrnoException | UncheckedIOException error) {
+            throw new BackendStartupException("离线后端准备失败：" + error.getMessage(), canReinstall, error);
+        }
+    }
+
+    private static void awaitPreviousWorker() throws IOException {
+        if (previousWorker == null) return;
+        try {
+            if (!previousWorker.waitFor(5, TimeUnit.SECONDS)) {
+                throw new IOException("旧 Termux 后端进程尚未退出，请重试启动");
+            }
+            previousWorker = null;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("等待旧 Termux 后端退出时中断", error);
         }
     }
 
@@ -249,20 +274,54 @@ final class WideHarnessBackendLauncher {
 
     private static void requireSuccess(ProcessBuilder command) throws IOException {
         Process process = command.redirectErrorStream(true).start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(CHECK_TIMEOUT_SECONDS);
+        FutureTask<String> output = new FutureTask<>(() -> readCheckOutput(process.getInputStream()));
+        Thread drain = new Thread(output, "WideHarness runtime check output");
+        drain.setDaemon(true);
         try {
+            drain.start();
             process.getOutputStream().close();
-            if (!process.waitFor(45, TimeUnit.SECONDS)) throw new IOException("后端运行时检查超时");
-            if (process.exitValue() != 0) {
-                try (InputStream output = process.getInputStream()) {
-                    throw new IOException("后端运行时检查失败：\n" + readText(output).trim());
-                }
+            if (!process.waitFor(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                throw new IOException("后端运行时检查超时");
+            }
+            int exitCode = process.exitValue();
+            if (exitCode != 0) {
+                String detail = output.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS).trim();
+                throw new IOException("后端运行时检查失败（退出码 " + exitCode + "）" +
+                    (detail.isEmpty() ? "" : "：\n" + detail));
             }
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             throw new IOException("后端运行时检查已中断", error);
+        } catch (ExecutionException | TimeoutException error) {
+            throw new IOException("无法读取后端运行时检查输出（退出码 " + process.exitValue() + "）", error);
         } finally {
             process.destroyForcibly();
+            output.cancel(true);
         }
+    }
+
+    private static String readCheckOutput(InputStream stream) throws IOException {
+        // Keep the end of the diagnostic even when the subprocess writes more than the pipe capacity.
+        byte[] tail = new byte[CHECK_OUTPUT_LIMIT];
+        byte[] buffer = new byte[CHECK_OUTPUT_LIMIT];
+        int next = 0;
+        int length = 0;
+        try (InputStream input = stream) {
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                int first = Math.min(count, tail.length - next);
+                System.arraycopy(buffer, 0, tail, next, first);
+                System.arraycopy(buffer, first, tail, 0, count - first);
+                next = (next + count) % tail.length;
+                length = Math.min(length + count, tail.length);
+            }
+        }
+        int start = (next + tail.length - length) % tail.length;
+        int first = Math.min(length, tail.length - start);
+        System.arraycopy(tail, start, buffer, 0, first);
+        System.arraycopy(tail, 0, buffer, first, length - first);
+        return new String(buffer, 0, length, StandardCharsets.UTF_8);
     }
 
     private static String readText(InputStream input) throws IOException {
@@ -292,12 +351,10 @@ final class WideHarnessBackendLauncher {
     }
 
     private static void removeUnusedRuntimes(File root, File keep) {
-        runtimesInUse.values().forEach(processes -> processes.removeIf(process -> !process.isAlive()));
-        runtimesInUse.values().removeIf(Set::isEmpty);
         File[] children = root.listFiles();
         if (children == null) return;
         for (File child : children) {
-            if (child.getName().matches("runtime-[0-9]+") && !child.equals(keep) && !runtimesInUse.containsKey(child)) {
+            if (child.getName().matches("runtime-[0-9]+") && !child.equals(keep)) {
                 discard(child);
             }
         }

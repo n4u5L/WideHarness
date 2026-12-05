@@ -84,7 +84,7 @@ class FrontendActivity : ComponentActivity() {
 internal sealed interface BackendStartup {
     data class Preparing(val reinstalling: Boolean = false) : BackendStartup
     data object Ready : BackendStartup
-    data class Failed(val message: String) : BackendStartup
+    data class Failed(val message: String, val canReinstallDependencies: Boolean) : BackendStartup
 }
 
 internal class FrontendViewModel(application: Application) : AndroidViewModel(application) {
@@ -108,13 +108,15 @@ internal class FrontendViewModel(application: Application) : AndroidViewModel(ap
         preparation = viewModelScope.launch {
             try {
                 settingsStore.awaitLoaded()
-                backend.prepare(reinstallDependencies)
-                state.loadConversationIndex()
+                state.loadConversationIndex(reinstallDependencies)
                 startup = BackendStartup.Ready
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                startup = BackendStartup.Failed(error.message ?: "无法启动聊天后端")
+                startup = BackendStartup.Failed(
+                    error.message ?: "无法启动聊天后端",
+                    (error as? BackendStartupException)?.canReinstallDependencies == true,
+                )
             }
         }
     }
@@ -203,7 +205,7 @@ private fun Frontend(
 @Composable
 private fun BackendStartupPage(startup: BackendStartup, retry: (Boolean) -> Unit) {
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp),
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             when (startup) {
                 is BackendStartup.Preparing -> {
@@ -212,9 +214,11 @@ private fun BackendStartupPage(startup: BackendStartup, retry: (Boolean) -> Unit
                 }
                 is BackendStartup.Failed -> {
                     Text("聊天后端准备失败")
-                    Text(startup.message)
+                    Text(startup.message, Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()))
                     Button(onClick = { retry(false) }) { Text("重试启动") }
-                    TextButton(onClick = { retry(true) }) { Text("重新安装依赖") }
+                    if (startup.canReinstallDependencies) {
+                        TextButton(onClick = { retry(true) }) { Text("重新安装依赖") }
+                    }
                 }
                 BackendStartup.Ready -> Unit
             }

@@ -5,8 +5,8 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.IOException
-import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +31,13 @@ import me.rerere.ai.provider.ModelCapabilities
 import me.rerere.ai.ui.UIMessage
 
 private const val MAX_FRAME = 16 * 1024 * 1024
+private const val BACKEND_HANDSHAKE_TIMEOUT_MS = 60_000L
+private const val STARTUP_INDEX_IDLE_TIMEOUT_MS = 30_000L
+
+class BackendStartupException(message: String, val canReinstallDependencies: Boolean, cause: Throwable) :
+    IOException(message, cause)
+
+internal data class BackendIndex(val workspaces: List<Workspace>, val conversations: List<JsonObject>)
 
 internal data class BackendModelConfig(
     val connectionId: String,
@@ -53,8 +60,31 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
     private var worker: PipeWorker? = null
     private var closed = false
 
-    suspend fun prepare(reinstallDependencies: Boolean = false) {
-        connect(reinstallDependencies)
+    suspend fun prepare(reinstallDependencies: Boolean): BackendIndex {
+        val connection = connect(reinstallDependencies)
+        val workspaces = readStartupIndex(connection, "list_workspaces", "工作区索引").map { row ->
+            Workspace(requireNotNull(row.string("id")), requireNotNull(row.string("name")))
+        }
+        val conversations = readStartupIndex(connection, "list_conversations", "会话索引")
+        return BackendIndex(workspaces, conversations)
+    }
+
+    private suspend fun readStartupIndex(connection: PipeWorker, operation: String, label: String): List<JsonObject> {
+        val id = Uuid.random().toString()
+        val rows = mutableListOf<JsonObject>()
+        try {
+            connection.request(id, buildJsonObject {
+                put("id", id)
+                put("operation", operation)
+            }, replyIdleTimeoutMillis = STARTUP_INDEX_IDLE_TIMEOUT_MS) { rows.add(it) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            val failure = IOException("无法读取${label}：${error.message ?: "后端请求失败"}", error)
+            connection.close(failure)
+            throw failure
+        }
+        return rows
     }
 
     suspend fun streamTurn(
@@ -113,12 +143,6 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         } finally {
             connection.unsubscribe(turnId)
         }
-    }
-
-    suspend fun listConversations(): List<JsonObject> = buildListFrom("list_conversations")
-
-    suspend fun listWorkspaces(): List<Workspace> = buildListFrom("list_workspaces").map { row ->
-        Workspace(requireNotNull(row.string("id")), requireNotNull(row.string("name")))
     }
 
     suspend fun saveWorkspace(workspace: Workspace) {
@@ -209,7 +233,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             put("operation", operation)
             threadId?.let { put("thread_id", it) }
             fields()
-        }, onRow)
+        }, onRow = onRow)
     }
 
     suspend fun cancelTurn(threadId: String, turnId: String) {
@@ -249,7 +273,6 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         }
         if (reinstallDependencies) existing?.close(IOException("正在重新安装后端依赖"))
         val connection = existing?.takeUnless { it.isClosed } ?: withContext(Dispatchers.IO) {
-            existing?.awaitExit()
             synchronized(lifecycleLock) { check(!closed) }
             val connection = PipeWorker(startWorker(reinstallDependencies))
             synchronized(lifecycleLock) {
@@ -262,8 +285,8 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             scope.launch(Dispatchers.IO) { connection.readEvents() }
             connection
         }
-        if (withTimeoutOrNull(15_000) { connection.awaitReady(); true } == null) {
-            val error = IOException("Termux 后端启动超时")
+        if (withTimeoutOrNull(BACKEND_HANDSHAKE_TIMEOUT_MS) { connection.awaitReady(); true } == null) {
+            val error = IOException("等待 Termux 后端握手超时")
             connection.close(error)
             throw error
         }
@@ -285,10 +308,6 @@ private class PipeWorker(private val process: Process) {
 
     suspend fun awaitReady() = ready.await()
 
-    fun awaitExit() {
-        if (!process.waitFor(5, TimeUnit.SECONDS)) throw IOException("旧 Termux 后端进程尚未退出")
-    }
-
     fun subscribe(turnId: String): Channel<TermuxTurnEvent> = synchronized(lock) {
         failure?.let { throw it }
         Channel<TermuxTurnEvent>(Channel.UNLIMITED).also { turns[turnId] = it }
@@ -300,7 +319,12 @@ private class PipeWorker(private val process: Process) {
         synchronized(lock) { turns.remove(turnId) }?.cancel()
     }
 
-    suspend fun request(requestId: String, command: JsonObject, onRow: (JsonObject) -> Unit = {}) {
+    suspend fun request(
+        requestId: String,
+        command: JsonObject,
+        replyIdleTimeoutMillis: Long? = null,
+        onRow: (JsonObject) -> Unit = {},
+    ) {
         val payload = command.toString().toByteArray(Charsets.UTF_8)
         require(payload.size <= MAX_FRAME) { "消息超过 Termux 后端的大小限制" }
         val reply = Channel<JsonObject>(Channel.UNLIMITED)
@@ -316,8 +340,14 @@ private class PipeWorker(private val process: Process) {
                     output.flush()
                 }
             }
-            for (batch in reply) {
-                (batch["rows"] as JsonArray).forEach { onRow(it.jsonObject) }
+            val batches = reply.iterator()
+            while (if (replyIdleTimeoutMillis == null) {
+                batches.hasNext()
+            } else {
+                withTimeoutOrNull(replyIdleTimeoutMillis) { batches.hasNext() }
+                    ?: throw IOException("等待后端回复超时")
+            }) {
+                (batches.next()["rows"] as JsonArray).forEach { onRow(it.jsonObject) }
             }
         } catch (error: IOException) {
             close(error)

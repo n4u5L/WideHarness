@@ -234,16 +234,15 @@ final class TermuxInstaller {
     }
 
     private static void validateBootstrap(Context context) throws IOException {
-        File status = new File(TERMUX_PREFIX_DIR, "var/lib/dpkg/status");
-        if (!status.isFile() || !status.canRead() || status.length() == 0) {
-            throw new IOException("Termux package database is missing or unreadable: " + status);
-        }
+        Error prefixError = TermuxFileUtils.isTermuxPrefixDirectoryAccessible(false, true);
+        if (prefixError != null) throw new IOException(Error.getMinimalErrorString(prefixError));
         for (String path : new String[] {TermuxConstants.TERMUX_HOME_DIR_PATH, TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH}) {
-            Error error = ensureDirectoryExists(new File(path));
+            Error error = FileUtils.validateDirectoryFileExistenceAndPermissions("Termux directory", path,
+                null, true, FileUtils.APP_WORKING_DIRECTORY_PERMISSIONS, true, true, false, false);
             if (error != null) throw new IOException(Error.getMinimalErrorString(error));
         }
         File environment = new File(TermuxConstants.TERMUX_ENV_FILE_PATH);
-        if (!environment.isFile() || environment.length() == 0) {
+        if (!environment.isFile() || !environment.canRead() || environment.length() == 0) {
             TermuxShellEnvironment.writeEnvironmentToFile(context);
             if (!environment.isFile() || !environment.canRead() || environment.length() == 0) {
                 throw new IOException("Cannot restore the Termux environment file: " + environment);
@@ -251,8 +250,6 @@ final class TermuxInstaller {
         }
         verifyCommand(context, "sh", "-c", ":");
         verifyCommand(context, "bash", "--version");
-        verifyCommand(context, "apt-get", "--version");
-        verifyCommand(context, "dpkg", "--version");
     }
 
     private static void verifyCommand(Context context, String executable, String... arguments) throws IOException {

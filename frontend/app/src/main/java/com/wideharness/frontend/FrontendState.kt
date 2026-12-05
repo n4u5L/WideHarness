@@ -569,9 +569,9 @@ internal class FrontendState(
         if (existing >= 0) conversations[existing] = conversation else conversations.add(0, conversation)
     }
 
-    suspend fun loadConversationIndex() {
-        val savedWorkspaces = backendClient.listWorkspaces()
-        val stored = backendClient.listConversations().map { row ->
+    suspend fun loadConversationIndex(reinstallDependencies: Boolean) {
+        val (savedWorkspaces, savedConversations) = backendClient.prepare(reinstallDependencies)
+        val stored = savedConversations.map { row ->
             Conversation(
                 id = requireNotNull(row.string("id")),
                 title = row.string("title").orEmpty(),
