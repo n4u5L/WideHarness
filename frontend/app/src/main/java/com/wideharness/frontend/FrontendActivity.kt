@@ -31,18 +31,21 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.SavedStateHandle
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlin.uuid.Uuid
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.rikkahub.ui.context.ComponentEnvironment
@@ -66,7 +69,8 @@ class FrontendActivity : ComponentActivity() {
         acceptShare(intent)
         val host = application as FrontendHost
         setContent {
-            Frontend(frontendModel.state, frontendModel.startup, frontendModel::prepareBackend, sharedText,
+            val runtime = frontendModel.runtime
+            Frontend(runtime.state, frontendModel.navigation, runtime.startup, runtime::prepareBackend, sharedText,
                 { host.openTerminal(this) }) { sharedText = null }
         }
     }
@@ -87,25 +91,32 @@ internal sealed interface BackendStartup {
     data class Failed(val message: String, val canReinstallDependencies: Boolean) : BackendStartup
 }
 
-internal class FrontendViewModel(application: Application) : AndroidViewModel(application) {
-    private val backend = BackendClient((application as FrontendHost)::startBackend, viewModelScope)
+internal class FrontendViewModel(application: Application, savedState: SavedStateHandle) : AndroidViewModel(application) {
+    val runtime = FrontendRuntime.get(application).also { it.ensurePrepared() }
+    val navigation = Navigation(savedState)
+}
+
+internal class FrontendRuntime private constructor(application: Application) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val backend = BackendClient((application as FrontendHost)::startBackend, scope)
+    val generation = ChatGeneration(application)
     private val settingsStore = FrontendSettingsStore.get(application)
     val state = FrontendState(
-        viewModelScope, backend, settingsStore,
+        scope, backend, generation, settingsStore,
         application.getSharedPreferences("rikkahub.preferences", Context.MODE_PRIVATE),
     )
     var startup by mutableStateOf<BackendStartup>(BackendStartup.Preparing())
         private set
     private var preparation: Job? = null
 
-    init {
-        prepareBackend()
+    fun ensurePrepared() {
+        if (preparation == null) prepareBackend()
     }
 
     fun prepareBackend(reinstallDependencies: Boolean = false) {
         if (startup == BackendStartup.Ready || preparation?.isActive == true) return
         startup = BackendStartup.Preparing(reinstallDependencies)
-        preparation = viewModelScope.launch {
+        preparation = scope.launch {
             try {
                 settingsStore.awaitLoaded()
                 state.loadConversationIndex(reinstallDependencies)
@@ -121,15 +132,20 @@ internal class FrontendViewModel(application: Application) : AndroidViewModel(ap
         }
     }
 
-    override fun onCleared() {
-        backend.close()
+    companion object {
+        private var instance: FrontendRuntime? = null
+
+        fun get(application: Application): FrontendRuntime =
+            instance ?: FrontendRuntime(application).also { instance = it }
     }
 }
 
-internal class Navigation {
+internal class Navigation(private val savedState: SavedStateHandle) {
     private var stack by mutableStateOf(listOf(Screen(Destination.Chat)))
     val current: Screen get() = stack.last()
     val canGoBack: Boolean get() = stack.size > 1
+    val conversationId = savedState.getMutableStateFlow("conversation", Uuid.random().toString())
+    val draftWorkspaceId = savedState.getMutableStateFlow<String?>("workspace", null)
 
     fun open(destination: Destination, itemId: String? = null) {
         val screen = Screen(destination, itemId)
@@ -140,8 +156,9 @@ internal class Navigation {
         if (canGoBack) stack = stack.dropLast(1)
     }
 
-    fun chat(state: FrontendState, id: String, workspaceId: String? = null) {
-        state.selectConversation(id, workspaceId)
+    fun chat(id: String, workspaceId: String? = null) {
+        conversationId.value = id
+        draftWorkspaceId.value = workspaceId
         stack = listOf(Screen(Destination.Chat))
     }
 }
@@ -149,13 +166,13 @@ internal class Navigation {
 @Composable
 private fun Frontend(
     state: FrontendState,
+    navigation: Navigation,
     startup: BackendStartup,
     retryStartup: (Boolean) -> Unit,
     sharedText: String?,
     onOpenTerminal: () -> Unit,
     onShareHandled: () -> Unit,
 ) {
-    val navigation = remember { Navigation() }
     androidx.compose.runtime.LaunchedEffect(sharedText) {
         if (sharedText != null) navigation.open(Destination.ShareHandler)
     }

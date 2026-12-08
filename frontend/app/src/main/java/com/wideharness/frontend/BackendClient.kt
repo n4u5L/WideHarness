@@ -1,5 +1,6 @@
 package com.wideharness.frontend
 
+import android.util.Log
 import dev.wideharness.frontend.backend.TermuxTurnEvent
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -33,6 +34,7 @@ import me.rerere.ai.ui.UIMessage
 private const val MAX_FRAME = 16 * 1024 * 1024
 private const val BACKEND_HANDSHAKE_TIMEOUT_MS = 60_000L
 private const val STARTUP_INDEX_IDLE_TIMEOUT_MS = 30_000L
+private const val TURN_INPUT_REPLY_TIMEOUT_MS = 30_000L
 
 class BackendStartupException(message: String, val canReinstallDependencies: Boolean, cause: Throwable) :
     IOException(message, cause)
@@ -55,6 +57,9 @@ internal data class BackendModelConfig(
 )
 
 internal class BackendClient(private val startWorker: (Boolean) -> Process, private val scope: CoroutineScope) {
+    fun interface TurnInput {
+        suspend fun queue(message: UIMessage): Boolean
+    }
     private val connectLock = Mutex()
     private val lifecycleLock = Any()
     private var worker: PipeWorker? = null
@@ -92,7 +97,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         conversation: Conversation,
         turnId: String,
         message: UIMessage,
-        onSubmitted: () -> Unit,
+        onSubmitted: (TurnInput) -> Unit,
         onEvent: (TermuxTurnEvent) -> Unit,
     ): Boolean {
         val connection = connect()
@@ -126,16 +131,19 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
                     settled = TermuxTurnEvent.decode(receipt.toString())
                 }
             }
-            onSubmitted()
+            onSubmitted { input -> queueTurnInput(connection, conversation.id, turnId, input) }
             settled?.let { terminal ->
                 onEvent(terminal)
                 return true
             }
+            var terminalSeen = false
             for (event in events) {
+                if (event.threadId != conversation.id) continue
+                if (event is TermuxTurnEvent.CleanupFinished) return !terminalSeen
                 onEvent(event)
                 when (event) {
                     is TermuxTurnEvent.Completed, is TermuxTurnEvent.Cancelled, is TermuxTurnEvent.Failed,
-                    is TermuxTurnEvent.SettlementUnknown -> return false
+                    is TermuxTurnEvent.SettlementUnknown -> terminalSeen = true
                     else -> Unit
                 }
             }
@@ -225,6 +233,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         operation: String,
         threadId: String?,
         fields: JsonObjectBuilder.() -> Unit = {},
+        replyIdleTimeoutMillis: Long? = null,
         onRow: (JsonObject) -> Unit = {},
     ) {
         val requestId = Uuid.random().toString()
@@ -233,7 +242,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             put("operation", operation)
             threadId?.let { put("thread_id", it) }
             fields()
-        }, onRow = onRow)
+        }, replyIdleTimeoutMillis = replyIdleTimeoutMillis, onRow = onRow)
     }
 
     suspend fun cancelTurn(threadId: String, turnId: String) {
@@ -248,14 +257,20 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         })
     }
 
-    suspend fun queueTurnInput(threadId: String, turnId: String, message: UIMessage): Boolean {
-        var queued = false
-        conversationRequest("queue_turn_input", threadId, fields = {
+    private suspend fun queueTurnInput(connection: PipeWorker, threadId: String, turnId: String, message: UIMessage): Boolean {
+        val requestId = Uuid.random().toString()
+        var queued: Boolean? = null
+        connection.request(requestId, buildJsonObject {
+            put("id", requestId)
+            put("operation", "queue_turn_input")
+            put("thread_id", threadId)
             put("turn_id", turnId)
             put("text", message.toText().trim())
             put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
-        }, onRow = { queued = it.string("queued") == "true" })
-        return queued
+        }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS, onRow = {
+            queued = it.string("queued")?.toBooleanStrictOrNull()
+        })
+        return queued ?: throw IOException("追加输入是否受理尚未确认")
     }
 
     fun close() {
@@ -345,7 +360,7 @@ private class PipeWorker(private val process: Process) {
                 batches.hasNext()
             } else {
                 withTimeoutOrNull(replyIdleTimeoutMillis) { batches.hasNext() }
-                    ?: throw IOException("等待后端回复超时")
+                    ?: throw IllegalStateException("等待后端回复超时")
             }) {
                 (batches.next()["rows"] as JsonArray).forEach { onRow(it.jsonObject) }
             }
@@ -389,6 +404,7 @@ private class PipeWorker(private val process: Process) {
         } catch (error: EOFException) {
             close(IOException("Termux 后端进程已退出", error))
         } catch (error: Exception) {
+            Log.w("BackendClient", "Unable to read the worker pipe (${error.javaClass.simpleName})")
             close(error)
         }
     }

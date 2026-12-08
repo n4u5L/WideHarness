@@ -40,6 +40,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -111,6 +112,7 @@ internal fun ChatPage(state: FrontendState, navigation: Navigation) {
 
 @Composable
 private fun ChatDrawer(state: FrontendState, navigation: Navigation, close: () -> Unit) {
+    val currentId by navigation.conversationId.collectAsState()
     val shortcuts: List<Pair<Destination, ImageVector>> = listOf(
         Destination.Workspaces to HugeIcons.Codesandbox,
         Destination.History to HugeIcons.TransactionHistory,
@@ -130,7 +132,7 @@ private fun ChatDrawer(state: FrontendState, navigation: Navigation, close: () -
             }
         }
         item {
-            FilledTonalButton(onClick = { close(); navigation.chat(state, Uuid.random().toString()) }, modifier = Modifier.fillMaxWidth()) {
+            FilledTonalButton(onClick = { close(); navigation.chat(Uuid.random().toString()) }, modifier = Modifier.fillMaxWidth()) {
                 Icon(HugeIcons.MessageAdd01, null)
                 Text(newChat, Modifier.padding(start = 8.dp))
             }
@@ -143,11 +145,11 @@ private fun ChatDrawer(state: FrontendState, navigation: Navigation, close: () -
         if (state.conversations.isNotEmpty()) item { Text("最近对话", style = MaterialTheme.typography.labelLarge) }
         items(state.conversations.sortedByDescending { it.pinned }, key = { it.id }) { conversation ->
             NavigationDrawerItem(label = { Text(conversation.title.ifBlank { newChat }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                selected = conversation.id == state.currentId, onClick = { close(); navigation.chat(state, conversation.id) })
+                selected = conversation.id == currentId, onClick = { close(); navigation.chat(conversation.id) })
         }
         }
         AssistantPicker(state.assistant, state.assistants, emptyList(),
-            onSelectAssistant = { state.selectAssistant(it); close(); navigation.chat(state, Uuid.random().toString()) },
+            onSelectAssistant = { state.selectAssistant(it); close(); navigation.chat(Uuid.random().toString()) },
             onEditAssistant = { close(); navigation.open(Destination.AssistantDetail, it.id) },
             modifier = Modifier.fillMaxWidth(),
             onClickSetting = { close(); navigation.open(Destination.Assistant) })
@@ -156,7 +158,10 @@ private fun ChatDrawer(state: FrontendState, navigation: Navigation, close: () -
 
 @Composable
 private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer: (() -> Unit)?) {
-    val conversation = state.current
+    val conversationId by navigation.conversationId.collectAsState()
+    val draftWorkspaceId by navigation.draftWorkspaceId.collectAsState()
+    val conversation = state.conversation(conversationId, draftWorkspaceId)
+    val uiScope = rememberCoroutineScope()
     val input = remember(conversation.id) { ChatInputState() }
     val haze = rememberHazeState()
     val list = rememberLazyListState()
@@ -178,12 +183,17 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
 
     LaunchedEffect(conversation.id) { state.loadMessages(conversation.id) }
 
+    val failedInput = state.failedForegroundInput(conversation.id)
+    LaunchedEffect(conversation.id, failedInput) {
+        if (failedInput != null && input.isEmpty()) input.setContents(failedInput.parts)
+    }
+
     LaunchedEffect(state.backendErrors[conversation.id]) {
         state.backendErrors[conversation.id]?.let { toaster.show("后端：$it") }
     }
 
     fun send() {
-        if (input.isEmpty() || !messagesLoaded) return
+        if (input.isEmpty() || !messagesLoaded || state.isPreparingTurn(conversation.id)) return
         val messageId = editingMessage
         val parts = input.getContents()
         val requestText = parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }.trim()
@@ -215,7 +225,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
             state.startBackendTurn(conversation.copy(title = title, reasoningLevel = reasoningLevel), message, config)
         } else {
             conversation.messages.firstOrNull { it.id == messageId }?.let { message ->
-                state.saveMessage(conversation.id, message.copy(parts = parts))
+                state.saveMessage(conversation, message.copy(parts = parts))
             }
         }
         editingMessage = null
@@ -267,7 +277,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                     },
                     actions = {
                         ChatTopBarCapsule(haze, state.display, true, Modifier.padding(end = 8.dp)) {
-                            IconButton(onClick = { navigation.chat(state, Uuid.random().toString(), workspace?.id) }) {
+                            IconButton(onClick = { navigation.chat(Uuid.random().toString(), workspace?.id) }) {
                                 Icon(HugeIcons.MessageAdd01, newChat)
                             }
                             Box {
@@ -279,7 +289,15 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                         state.updateConversation(conversation.id) { it.copy(pinned = !it.pinned) }
                                         chatMenu = false
                                     }, enabled = conversation.messages.isNotEmpty())
-                                    DropdownMenuItem({ Text("删除对话") }, { state.deleteConversation(conversation.id); chatMenu = false }, enabled = conversation.messages.isNotEmpty())
+                                    DropdownMenuItem({ Text("删除对话") }, {
+                                        chatMenu = false
+                                        val deletion = state.deleteConversation(conversation.id)
+                                        uiScope.launch {
+                                            if (deletion.await() != null && navigation.conversationId.value == conversation.id) {
+                                                navigation.chat(Uuid.random().toString(), workspace?.id)
+                                            }
+                                        }
+                                    }, enabled = conversation.messages.isNotEmpty())
                                     DropdownMenuItem({ Text(Destination.Setting.title) }, { chatMenu = false; navigation.open(Destination.Setting) })
                                 }
                             }
@@ -289,6 +307,11 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
             },
             bottomBar = {
                 Column {
+                    if (!loading && state.hasUnconfirmedTurn(conversation.id)) {
+                        androidx.compose.material3.TextButton(onClick = { state.retryTurnOutcome(conversation.id) }) {
+                            Text("轮次结果尚未确认，重试读取")
+                        }
+                    }
                     if (queuedInputs > 0) {
                         Text(
                             "$queuedInputs 条消息等待发送给模型",
@@ -350,14 +373,25 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                 assistant = AssistantPresentation(state.assistant.name),
                                 lastMessage = lastMessage,
                                 onFork = {
-                                    state.forkConversation(conversation.id, message.id) { navigation.chat(state, it) }
+                                    val fork = state.forkConversation(conversation.id, message.id)
+                                    uiScope.launch {
+                                        val id = fork.await()
+                                        if (id != null && navigation.conversationId.value == conversation.id) navigation.chat(id)
+                                    }
                                 },
                                 onRegenerate = null,
-                                onEdit = { editingMessage = message.id; input.setContents(message.parts) },
+                                onEdit = {
+                                    if (state.isBackendTurnActive(conversation.id)) {
+                                        toaster.show("请等待当前回复结束后再修改消息")
+                                    } else {
+                                        editingMessage = message.id
+                                        input.setContents(message.parts)
+                                    }
+                                },
                                 onShare = { navigation.open(Destination.ShareHandler, message.id); toaster.show(shareTitle) },
                                 onDelete = { state.deleteMessage(conversation.id, message.id) },
                                 onUpdate = { node ->
-                                    state.saveMessage(conversation.id, node.messages[node.selectIndex])
+                                    state.saveMessage(conversation, node.messages[node.selectIndex])
                                 },
                                 isFavorite = message.id in conversation.favoriteMessageIds,
                                 onToggleFavorite = { state.toggleFavorite(conversation.id, message.id) },
@@ -387,7 +421,11 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         workspaces = state.workspaces.map { WorkspacePickerItem(it.id, it.name) },
         onSelect = { workspaceId ->
             showWorkspacePicker = false
-            state.moveConversation(conversation.id, workspaceId)
+            if (state.conversations.any { it.id == conversation.id }) {
+                state.moveConversation(conversation.id, workspaceId)
+            } else {
+                navigation.draftWorkspaceId.value = workspaceId
+            }
         },
         onManage = { showWorkspacePicker = false; navigation.open(Destination.Workspaces) },
         onDismiss = { showWorkspacePicker = false },
@@ -451,9 +489,9 @@ internal fun ConversationPage(state: FrontendState, navigation: Navigation, dest
                             conversation.messages.lastOrNull()?.summaryAsText(72)
                         } else conversation.preview
                         if (destination == Destination.History) link(conversation.title, preview) {
-                            navigation.chat(state, conversation.id)
+                            navigation.chat(conversation.id)
                         }
-                        messages.forEach { message -> link(message) { navigation.chat(state, conversation.id) } }
+                        messages.forEach { message -> link(message) { navigation.chat(conversation.id) } }
                     }
                 }
             }
@@ -463,19 +501,30 @@ internal fun ConversationPage(state: FrontendState, navigation: Navigation, dest
 
 @Composable
 internal fun SharePage(state: FrontendState, navigation: Navigation, shared: String, onHandled: () -> Unit) {
+    val uiScope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
     val itemId = navigation.current.itemId
-    val text = shared.ifBlank { state.current.messages.firstOrNull { it.id == itemId }?.toText().orEmpty() }
+    val conversationId by navigation.conversationId.collectAsState()
+    val text = shared.ifBlank { state.conversation(conversationId).messages.firstOrNull { it.id == itemId }?.toText().orEmpty() }
     Page(Destination.ShareHandler, { onHandled(); navigation.back() }) {
         PageColumn {
             if (text.isNotBlank()) HeadingCard("共享内容", text)
             CardGroup(title = { Text("发送到助手") }) {
                 state.assistants.forEach { assistant ->
                     link(assistant.name) {
-                        state.selectAssistant(assistant)
-                        val conversation = Conversation(title = text.take(36))
-                        if (text.isNotBlank()) state.saveMessage(conversation.id, UIMessage.user(text), conversation.title)
-                        onHandled()
-                        navigation.chat(state, conversation.id)
+                        if (!saving) {
+                            saving = true
+                            state.selectAssistant(assistant)
+                            val conversation = Conversation(title = text.take(36))
+                            val save = if (text.isNotBlank()) state.saveMessage(conversation, UIMessage.user(text)) else null
+                            uiScope.launch {
+                                if (save == null || save.await() != null) {
+                                    onHandled()
+                                    navigation.chat(conversation.id)
+                                }
+                                saving = false
+                            }
+                        }
                     }
                 }
             }

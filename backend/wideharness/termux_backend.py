@@ -33,4 +33,5 @@ class TermuxBackend(Backend):
         super().__init__(
             executor=executor, environment_id="termux", default_cwd=Path.cwd(),
             database_path=database_path, database_lock=acquire_database(database_path), event_sink=event_sink,
+            report_turn_cleanup=True,
         )

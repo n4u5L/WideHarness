@@ -1,8 +1,10 @@
 package dev.wideharness.frontend.backend
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.serialization.json.JsonElement
 import me.rerere.ai.core.GenerationStats
 import me.rerere.ai.ui.UIMessage
@@ -10,6 +12,8 @@ import me.rerere.ai.ui.UIMessagePart
 
 /** Events published by TermuxBackend. A host passes the events from its transport to [decode]. */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
+@JsonClassDiscriminator("event")
 sealed interface TermuxTurnEvent {
     val threadId: String
     val turnId: String
@@ -165,9 +169,15 @@ sealed interface TermuxTurnEvent {
         @SerialName("turn_id") override val turnId: String,
     ) : TermuxTurnEvent
 
+    @Serializable
+    @SerialName("turn_cleanup_finished")
+    data class CleanupFinished(
+        @SerialName("thread_id") override val threadId: String,
+        @SerialName("turn_id") override val turnId: String,
+    ) : TermuxTurnEvent
+
     companion object {
         private val json = Json {
-            classDiscriminator = "event"
             ignoreUnknownKeys = true
         }
 

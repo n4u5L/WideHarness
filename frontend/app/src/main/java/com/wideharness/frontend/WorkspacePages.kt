@@ -26,11 +26,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Codesandbox
 import me.rerere.hugeicons.stroke.MoreVertical
@@ -38,6 +40,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 
 @Composable
 internal fun WorkspaceListPage(state: FrontendState, navigation: Navigation) {
+    val uiScope = rememberCoroutineScope()
     var creating by remember { mutableStateOf(false) }
     val counts = state.conversations.groupingBy { it.workspaceId }.eachCount()
 
@@ -65,14 +68,17 @@ internal fun WorkspaceListPage(state: FrontendState, navigation: Navigation) {
         }
     }
     if (creating) EntryDialog("新建工作区", "工作区名称", close = { creating = false }) { name ->
-        state.saveWorkspace(null, name) { id ->
-            if (navigation.current.destination == Destination.Workspaces) navigation.open(Destination.WorkspaceDetail, id)
+        val save = state.saveWorkspace(null, name)
+        uiScope.launch {
+            val id = save.await()
+            if (id != null && navigation.current.destination == Destination.Workspaces) navigation.open(Destination.WorkspaceDetail, id)
         }
     }
 }
 
 @Composable
 internal fun WorkspaceDetailPage(state: FrontendState, navigation: Navigation, id: String) {
+    val uiScope = rememberCoroutineScope()
     val workspace = state.workspaces.firstOrNull { it.id == id }
     if (workspace == null) {
         Page(Destination.WorkspaceDetail, navigation::back) { EmptyPage("工作区不存在") }
@@ -81,7 +87,7 @@ internal fun WorkspaceDetailPage(state: FrontendState, navigation: Navigation, i
     val conversations = state.conversations.filter { it.workspaceId == id }.sortedByDescending { it.pinned }
     val otherConversations = state.conversations.filter { it.workspaceId != id }
     val newChat = Destination.Chat.label()
-    val startChat = { navigation.chat(state, Uuid.random().toString(), workspace.id) }
+    val startChat = { navigation.chat(Uuid.random().toString(), workspace.id) }
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
@@ -120,7 +126,7 @@ internal fun WorkspaceDetailPage(state: FrontendState, navigation: Navigation, i
                         conversation.messages.lastOrNull()?.summaryAsText(72)
                     } else conversation.preview
                     CardGroup {
-                        link(conversation.title.ifBlank { newChat }, preview) { navigation.chat(state, conversation.id) }
+                        link(conversation.title.ifBlank { newChat }, preview) { navigation.chat(conversation.id) }
                     }
                 }
             }
@@ -137,8 +143,9 @@ internal fun WorkspaceDetailPage(state: FrontendState, navigation: Navigation, i
         confirmButton = {
             TextButton(onClick = {
                 deleting = false
-                state.deleteWorkspace(workspace.id) {
-                    if (navigation.current == Screen(Destination.WorkspaceDetail, id)) navigation.back()
+                val deletion = state.deleteWorkspace(workspace.id)
+                uiScope.launch {
+                    if (deletion.await() != null && navigation.current == Screen(Destination.WorkspaceDetail, id)) navigation.back()
                 }
             }) { Text("删除") }
         },

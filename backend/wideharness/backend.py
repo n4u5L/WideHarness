@@ -189,6 +189,7 @@ class Backend:
         self, *, executor: Environment, environment_id: str, default_cwd: Path,
         database_path: Path, database_lock: BinaryIO, allow_login_shell: bool = True,
         approval_available: bool = False, event_sink: Callable[[dict[str, Any]], None] | None = None,
+        report_turn_cleanup: bool = False,
     ) -> None:
         self._executor = executor
         self._environment_id = environment_id
@@ -197,6 +198,7 @@ class Backend:
         self._owner_thread = current_thread()
         self._owner_loop = _running_loop()
         self._events = _EventReader(self._require_owner, event_sink)
+        self._report_turn_cleanup = report_turn_cleanup
         self._clients: dict[str, ModelAdapter] = {}
         self._database_lock = database_lock
         try:
@@ -802,6 +804,17 @@ class Backend:
             if not running.admitted.done():
                 running.admitted.set_result(False)
             del self._running[turn.thread_id]
+            if self._report_turn_cleanup:
+                self._report_cleanup(turn, running.cleanup)
+
+    def _report_cleanup(self, turn: TurnContext, cleanup: asyncio.Task[None] | None) -> None:
+        def publish(_task: asyncio.Task[None] | None = None) -> None:
+            self._publish("turn_cleanup_finished", turn.thread_id, turn.sub_id)
+
+        if cleanup is None or cleanup.done():
+            publish()
+        else:
+            cleanup.add_done_callback(publish)
 
     def _interrupt(self, session: Session, turn: _RunningTurn) -> None:
         turn.cancel.set()
