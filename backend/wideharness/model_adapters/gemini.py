@@ -12,7 +12,7 @@ from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
     history_groups, json_text, required_string, resource_segment, result_data, result_image, usage_counts,
-    user_text, wire_name,
+    user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
 
@@ -73,7 +73,10 @@ class GeminiAdapter(ModelAdapter):
         native_image_results = family is not None and int(family[1]) >= 3
         for group in history_groups(request.history):
             if not isinstance(group, AssistantResponse):
-                contents.append({"role": "user", "parts": [{"text": user_text(group)}]})
+                text = user_text(group)
+                parts = [{"text": text}] if text else []
+                parts.extend({"inlineData": {"mimeType": image.mime_type, "data": image.data}} for image in user_images(group))
+                contents.append({"role": "user", "parts": parts or [{"text": text}]})
                 continue
             pairs = list(group.paired_results())
             native_calls = [self.native(call, request) for call, _ in pairs]

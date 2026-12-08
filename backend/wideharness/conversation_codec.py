@@ -79,8 +79,8 @@ def _decode_result(result: list) -> object:
 
 def encode_item(item: ConversationItem) -> tuple[str, dict[str, Any]]:
     match item:
-        case UserMessage(text=text):
-            return "user", {"text": text}
+        case UserMessage(text=text, image_paths=paths):
+            return "user", {"text": text, "image_paths": paths} if paths else {"text": text}
         case AssistantMessage():
             return "assistant", {
                 "text": item.text, "phase": item.phase.value, "message_id": item.message_id,
@@ -116,7 +116,7 @@ def encode_item(item: ConversationItem) -> tuple[str, dict[str, Any]]:
 def decode_item(kind: str, data: dict[str, Any]) -> ConversationItem:
     match kind:
         case "user":
-            return UserMessage(**data)
+            return UserMessage(**{**data, "image_paths": tuple(data.get("image_paths", ()))})
         case "assistant":
             return AssistantMessage(**{
                 **data, "phase": AssistantPhase(data["phase"]),

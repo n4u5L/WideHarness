@@ -236,7 +236,15 @@ def history_groups(
 
 
 def user_text(item: UserMessage | TurnInterrupted) -> str:
-    return item.text if isinstance(item, UserMessage) else item.message
+    if isinstance(item, TurnInterrupted):
+        return item.message
+    if item.image_paths and not item.images:
+        return f"{item.text}\n[Image attachment]".strip()
+    return item.text
+
+
+def user_images(item: UserMessage | TurnInterrupted) -> tuple[ImageToolResult, ...]:
+    return item.images if isinstance(item, UserMessage) else ()
 
 
 def call_arguments(call: ToolCall) -> str:

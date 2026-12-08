@@ -58,14 +58,18 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.Modality
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Codesandbox
+import me.rerere.hugeicons.stroke.Camera01
+import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.InLove
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MessageAdd01
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Rocket01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Settings03
@@ -76,6 +80,7 @@ import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.ai.WorkspacePickerItem
 import me.rerere.rikkahub.ui.components.ai.WorkspaceSelectSheet
+import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.message.AssistantPresentation
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.MessageNode
@@ -171,8 +176,10 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
     var chatMenu by remember { mutableStateOf(false) }
     var editTitle by remember { mutableStateOf(false) }
     var moreInput by remember { mutableStateOf(false) }
+    val attachments = androidx.compose.runtime.key(conversation.id) {
+        rememberChatAttachmentPickerActions(input) { moreInput = false }
+    }
     var showWorkspacePicker by remember(conversation.id) { mutableStateOf(false) }
-    var editingMessage by remember(conversation.id) { mutableStateOf<String?>(null) }
     var followBottom by remember(conversation.id) { mutableStateOf(true) }
     val model = state.modelProviders.flatMap { it.models }.firstOrNull { it.id == state.models.chatModelId }
     val workspace = state.workspaces.firstOrNull { it.id == conversation.workspaceId }
@@ -194,12 +201,25 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
 
     fun send() {
         if (input.isEmpty() || !messagesLoaded || state.isPreparingTurn(conversation.id)) return
-        val messageId = editingMessage
+        val messageId = input.editingMessage
         val parts = input.getContents()
-        val requestText = parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }.trim()
-        if (messageId == null && (requestText.isBlank() || parts.any { it !is UIMessagePart.Text })) {
-            toaster.show("聊天后端目前只支持纯文本消息")
-            return
+        val activeConfig = state.activeModelConfig(conversation.id)
+        val config = if (messageId == null) {
+            val selected = activeConfig ?: state.backendModelConfig(reasoningLevel) ?: run {
+                toaster.show("请在设置中启用服务商并选择受支持的聊天模型")
+                return
+            }
+            if (parts.any { it !is UIMessagePart.Text && it !is UIMessagePart.Image }) {
+                toaster.show("聊天支持文字和图片")
+                return
+            }
+            if (parts.any { it is UIMessagePart.Image } && Modality.IMAGE !in selected.inputModalities) {
+                toaster.show("当前模型不支持图片，请选择支持图片的模型")
+                return
+            }
+            selected
+        } else {
+            null
         }
         if (state.isBackendTurnActive(conversation.id)) {
             if (messageId != null) {
@@ -211,16 +231,11 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
             input.clearInput()
             return
         }
-        val config = if (messageId == null) {
-            val selected = state.backendModelConfig(reasoningLevel) ?: run {
-                toaster.show("请在设置中启用服务商并选择受支持的聊天模型")
-                return
-            }
-            selected
-        } else null
         if (config != null) {
             val message = UIMessage.user("").copy(parts = parts)
-            val title = conversation.title.ifBlank { message.summaryAsText(36).ifBlank { newChat } }
+            val title = conversation.title.ifBlank {
+                if (message.toText().isBlank()) "图片" else message.summaryAsText(36)
+            }
             followBottom = true
             state.startBackendTurn(conversation.copy(title = title, reasoningLevel = reasoningLevel), message, config)
         } else {
@@ -228,7 +243,6 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                 state.saveMessage(conversation, message.copy(parts = parts))
             }
         }
-        editingMessage = null
         input.clearInput()
     }
 
@@ -323,6 +337,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                     ChatInput(
                         state = input,
                         loading = loading,
+                        allowPastingTextAsFile = false,
                         quickMessages = state.quickMessages,
                         modelPicker = {
                             ModelSelector(state.models.chatModelId, state.modelProviders, ModelType.CHAT, onlyIcon = true,
@@ -384,7 +399,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                     if (state.isBackendTurnActive(conversation.id)) {
                                         toaster.show("请等待当前回复结束后再修改消息")
                                     } else {
-                                        editingMessage = message.id
+                                        input.editingMessage = message.id
                                         input.setContents(message.parts)
                                     }
                                 },
@@ -395,7 +410,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                 },
                                 isFavorite = message.id in conversation.favoriteMessageIds,
                                 onToggleFavorite = { state.toggleFavorite(conversation.id, message.id) },
-                                onOpenAttachment = { toaster.show("聊天后端目前只支持纯文本消息") },
+                                onOpenAttachment = { toaster.show("无法打开此附件") },
                             )
                         }
                         item { Spacer(Modifier.height(1.dp)) }
@@ -411,6 +426,9 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         val pageTitle = Destination.QuickMessages.label()
         val workspaceTitle = Destination.Workspaces.label()
         CardGroup(Modifier.padding(16.dp)) {
+            link("相册", icon = HugeIcons.Image02, action = attachments.onPickImage)
+            link("拍照", icon = HugeIcons.Camera01, action = attachments.onTakePicture)
+            link("画板", icon = HugeIcons.PaintBoard, action = attachments.onSketch)
             link(pageTitle) { moreInput = false; navigation.open(Destination.QuickMessages) }
             link(workspaceTitle, workspace?.name) { moreInput = false; showWorkspacePicker = true }
             link("对话系统提示词") { moreInput = false; navigation.open(Destination.AssistantPrompt, state.assistant.id) }

@@ -12,7 +12,7 @@ from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, as_object, historic_arguments, history_groups,
-    json_text, result_data, result_image, token_count, usage_counts, user_text, wire_name,
+    json_text, result_data, result_image, token_count, usage_counts, user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeResponse, StreamTiming, api_error, load_json
 
@@ -95,7 +95,16 @@ class AnthropicMessagesAdapter(ModelAdapter):
         messages: list[JsonObject] = []
         for group in history_groups(request.history):
             if not isinstance(group, AssistantResponse):
-                messages.append({"role": "user", "content": user_text(group)})
+                text = user_text(group)
+                images = user_images(group)
+                content = text
+                if images:
+                    content = [{"type": "text", "text": text}] if text else []
+                    content.extend(
+                        {"type": "image", "source": {"type": "base64", "media_type": image.mime_type, "data": image.data}}
+                        for image in images
+                    )
+                messages.append({"role": "user", "content": content})
                 continue
             blocks: list[JsonObject] = []
             for item in group.items:

@@ -16,7 +16,7 @@ from ..unified_exec import EXEC_COMMAND
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
     history_groups, json_text, required_string, resource_segment, result_data, result_image,
-    usage_counts, usage_detail, user_text, wire_name,
+    usage_counts, usage_detail, user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
 
@@ -150,7 +150,13 @@ class ResponsesAdapter(ModelAdapter):
         items: list[JsonObject] = []
         for group in history_groups(request.history):
             if not isinstance(group, AssistantResponse):
-                items.append({"role": "user", "content": user_text(group)})
+                text = user_text(group)
+                images = user_images(group)
+                content = text
+                if images:
+                    content = [{"type": "input_text", "text": text}] if text else []
+                    content.extend({"type": "input_image", "image_url": image.data_url} for image in images)
+                items.append({"role": "user", "content": content})
                 continue
             response_items: list[JsonObject] = []
             for item in group.items:

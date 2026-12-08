@@ -160,6 +160,7 @@ sealed interface TermuxTurnEvent {
         val status: Int? = null,
         val code: String? = null,
         @SerialName("outcome_unknown") val outcomeUnknown: Boolean = false,
+        val reason: String? = null,
     ) : TermuxTurnEvent
 
     @Serializable

@@ -150,7 +150,7 @@ internal fun MessageQueuePanel(
     editing?.let { message ->
         val input = remember(message.id) {
             ChatInputState().apply {
-                editingMessage = message.id
+                editingMessage = message.id.toString()
                 setContents(message.parts)
             }
         }

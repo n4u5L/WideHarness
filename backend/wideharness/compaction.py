@@ -4,8 +4,10 @@ import asyncio
 from bisect import bisect_right
 from contextlib import aclosing
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 from .conversation_codec import encode_item
+from .file_tools import ImageToolResult, load_image
 from .history import history_for_sampling
 from .model_adapters._common import ModelAdapter, estimated_input_tokens
 from .model_adapters._sse import ModelAPIError
@@ -13,8 +15,9 @@ from .model_client import (
     AssistantMessage, Completed, ConversationItem, ModelClientSession, ModelResponseEnd,
     OutputItemDone, RetryableSamplingError, SamplingRequest, ToolOutput, TurnInterrupted, UserMessage,
 )
+from .model_info import InputModality
 from .session import Session
-from .tool_types import ToolCall
+from .tool_types import RespondToModel, ToolCall
 
 
 SUMMARY_PREFIX = "Summary of the earlier conversation:\n\n"
@@ -29,6 +32,33 @@ _SUMMARY_REQUEST = UserMessage(
 
 class ContextBudgetError(RuntimeError):
     """No supported projection fits the active model's usable input budget."""
+
+
+class ImageInputError(ValueError):
+    """A saved chat image could not be prepared for the provider."""
+
+
+async def _prepare_images(
+    records: tuple[tuple[int, ConversationItem], ...], request: SamplingRequest,
+) -> tuple[tuple[int, ConversationItem], ...]:
+    if InputModality.IMAGE not in (request.model_info.input_modalities or ()):
+        return records
+    images: dict[str, ImageToolResult] = {}
+    prepared: list[tuple[int, ConversationItem]] = []
+    for seq, item in records:
+        if isinstance(item, UserMessage) and item.image_paths:
+            for name in item.image_paths:
+                if name not in images:
+                    path = Path(name)
+                    try:
+                        if path.is_symlink():
+                            raise ImageInputError("聊天图片链接已失效")
+                        images[name] = await asyncio.to_thread(load_image, path, original=False)
+                    except (OSError, RespondToModel) as error:
+                        raise ImageInputError("无法读取聊天图片，请重新导入图片") from error
+            item = replace(item, images=tuple(images[name] for name in item.image_paths))
+        prepared.append((seq, item))
+    return tuple(prepared)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +145,7 @@ async def prepare_request(
         if cancellation_token.is_set():
             raise asyncio.CancelledError
         boundary, records = session.sampling_history()
+        records = await _prepare_images(records, request)
         projected = replace(request, history=_project(records, instructions))
         if budget.soft is None:
             if budget.hard is not None and (tokens := measure_request(projected, client)) > budget.hard:

@@ -15,7 +15,7 @@ from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
     history_groups, json_text, resource_segment, result_data, result_image,
-    usage_counts, usage_detail, user_text, wire_name,
+    usage_counts, usage_detail, user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
 
@@ -165,7 +165,13 @@ class ChatCompletionsAdapter(ModelAdapter):
             messages.append({"role": "system", "content": self.instructions})
         for group in history_groups(request.history):
             if not isinstance(group, AssistantResponse):
-                messages.append({"role": "user", "content": user_text(group)})
+                text = user_text(group)
+                images = user_images(group)
+                content = text
+                if images:
+                    content = [{"type": "text", "text": text}] if text else []
+                    content.extend({"type": "image_url", "image_url": {"url": image.data_url}} for image in images)
+                messages.append({"role": "user", "content": content})
                 continue
             texts: list[str] = []
             refusals: list[str] = []

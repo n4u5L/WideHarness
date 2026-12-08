@@ -127,6 +127,7 @@ fun ChatInput(
     hazeState: HazeState,
     modifier: Modifier = Modifier,
     completionProviders: List<ChatCompletionProvider> = emptyList(),
+    allowPastingTextAsFile: Boolean = true,
     onMoreClick: () -> Unit,
     onCancelClick: () -> Unit,
     onSendClick: () -> Unit,
@@ -261,6 +262,7 @@ fun ChatInput(
                     TextInputRow(
                         state = state,
                         displaySettings = displaySettings,
+                        allowPastingTextAsFile = allowPastingTextAsFile,
                         quickMessages = quickMessages,
                         completionProviders = completionProviders,
                         onSendMessage = { sendMessage() },
@@ -454,12 +456,14 @@ private fun ActionIconButton(
 private fun TextInputRow(
     state: ChatInputState,
     displaySettings: DisplaySetting,
+    allowPastingTextAsFile: Boolean,
     quickMessages: List<QuickMessage>,
     completionProviders: List<ChatCompletionProvider>,
     onSendMessage: () -> Unit,
 ) {
     val attachmentStore = LocalAttachmentStore.current
     val scope = rememberCoroutineScope()
+    val toaster = LocalToaster.current
 
     var isEditingReasoning by remember { mutableStateOf(false) }
 
@@ -498,19 +502,29 @@ private fun TextInputRow(
         var isFullScreen by remember { mutableStateOf(false) }
         var completionList by remember { mutableStateOf<ChatCompletionList?>(null) }
         val receiveContentListener = remember(
-            state, attachmentStore, scope, displaySettings.pasteLongTextAsFile, displaySettings.pasteLongTextThreshold
+            state, attachmentStore, scope, toaster,
+            allowPastingTextAsFile, displaySettings.pasteLongTextAsFile, displaySettings.pasteLongTextThreshold,
         ) {
             ReceiveContentListener { transferableContent ->
                 when {
                     attachmentStore != null && transferableContent.hasMediaType(MediaType.Image) -> {
                         transferableContent.consume { item ->
                             val uri = item.uri ?: return@consume false
-                            scope.launch { state.addImages(attachmentStore.importContent(listOf(uri))) }
+                            scope.launch {
+                                try {
+                                    state.addImages(attachmentStore.importContent(listOf(uri)))
+                                } catch (error: CancellationException) {
+                                    throw error
+                                } catch (error: Exception) {
+                                    toaster.show(error.message ?: "无法导入图片", type = ToastType.Error)
+                                }
+                            }
                             true
                         }
                     }
 
-                    attachmentStore != null && displaySettings.pasteLongTextAsFile && transferableContent.hasMediaType(MediaType.Text) -> {
+                    attachmentStore != null && allowPastingTextAsFile && displaySettings.pasteLongTextAsFile &&
+                        transferableContent.hasMediaType(MediaType.Text) -> {
                         transferableContent.consume { item ->
                             val text = item.text?.toString()
                             if (text != null && text.length > displaySettings.pasteLongTextThreshold) {

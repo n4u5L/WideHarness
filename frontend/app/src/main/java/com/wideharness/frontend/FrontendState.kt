@@ -330,6 +330,8 @@ internal class FrontendState(
 
     fun isBackendTurnActive(conversationId: String): Boolean = activeTurns.containsKey(conversationId)
 
+    fun activeModelConfig(conversationId: String): BackendModelConfig? = activeTurns[conversationId]?.config
+
     fun isPreparingTurn(conversationId: String): Boolean = conversationId in preparingTurns
 
     fun failedForegroundInput(conversationId: String): UIMessage? = failedForegroundInputs[conversationId]
@@ -545,7 +547,7 @@ internal class FrontendState(
             is TermuxTurnEvent.Failed -> {
                 turn.needsRecovery = true
                 draft.clearDrafts()
-                backendErrors[conversationId] = if (event.outcomeUnknown) "模型请求结果未知 (${event.error})" else event.error
+                backendErrors[conversationId] = event.description()
             }
             is TermuxTurnEvent.SettlementUnknown -> {
                 turn.needsRecovery = true
@@ -659,9 +661,7 @@ internal class FrontendState(
                 if (unconfirmedTurns[id] == turnId) unconfirmedTurns.remove(id)
                 when (event) {
                     is TermuxTurnEvent.Completed -> backendErrors.remove(id)
-                    is TermuxTurnEvent.Failed -> backendErrors[id] = if (event.outcomeUnknown) {
-                        "模型请求结果未知 (${event.error})"
-                    } else event.error
+                    is TermuxTurnEvent.Failed -> backendErrors[id] = event.description()
                     is TermuxTurnEvent.Cancelled -> backendErrors[id] = "请求已取消"
                     else -> Unit
                 }
@@ -677,6 +677,12 @@ internal class FrontendState(
         backendErrors.remove(id)
         confirmTurn(id, turnId)
         loadStoredMessages(id, recovery = conversation)
+    }
+
+    private fun TermuxTurnEvent.Failed.description(): String = when {
+        outcomeUnknown -> "模型请求结果未知 ($error)"
+        error == "image_input" -> reason ?: "无法读取聊天图片"
+        else -> error
     }
 
     private suspend fun loadStoredMessages(id: String, recovery: Conversation? = null) {

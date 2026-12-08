@@ -17,6 +17,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,10 +60,16 @@ fun rememberChatAttachmentPickerActions(
     val scope = rememberCoroutineScope()
 
     suspend fun addImported(uris: List<Uri>, add: (List<Uri>) -> Unit) {
-        val imported = store.importContent(uris)
-        if (imported.isNotEmpty()) {
-            add(imported)
-            onAttachmentAdded()
+        try {
+            val imported = store.importContent(uris)
+            if (imported.isNotEmpty()) {
+                add(imported)
+                onAttachmentAdded()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            toaster.show(error.message ?: "无法导入附件", type = ToastType.Error)
         }
     }
     val cameraPermission = rememberPermissionState(PermissionCamera)
@@ -190,9 +197,15 @@ fun rememberChatAttachmentPickerActions(
             onConfirm = { result ->
                 showSketch = false
                 scope.launch {
-                    store.importSketch(result)?.let { uri ->
-                        inputState.addImages(listOf(uri))
-                        onAttachmentAdded()
+                    try {
+                        store.importSketch(result)?.let { uri ->
+                            inputState.addImages(listOf(uri))
+                            onAttachmentAdded()
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        toaster.show(error.message ?: "无法导入图片", type = ToastType.Error)
                     }
                 }
             },

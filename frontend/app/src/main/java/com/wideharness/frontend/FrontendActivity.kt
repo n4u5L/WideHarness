@@ -70,7 +70,7 @@ class FrontendActivity : ComponentActivity() {
         val host = application as FrontendHost
         setContent {
             val runtime = frontendModel.runtime
-            Frontend(runtime.state, frontendModel.navigation, runtime.startup, runtime::prepareBackend, sharedText,
+            Frontend(runtime.state, runtime.attachments, frontendModel.navigation, runtime.startup, runtime::prepareBackend, sharedText,
                 { host.openTerminal(this) }) { sharedText = null }
         }
     }
@@ -100,6 +100,7 @@ internal class FrontendRuntime private constructor(application: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val backend = BackendClient((application as FrontendHost)::startBackend, scope)
     val generation = ChatGeneration(application)
+    val attachments = ChatAttachments(application)
     private val settingsStore = FrontendSettingsStore.get(application)
     val state = FrontendState(
         scope, backend, generation, settingsStore,
@@ -166,6 +167,7 @@ internal class Navigation(private val savedState: SavedStateHandle) {
 @Composable
 private fun Frontend(
     state: FrontendState,
+    attachments: ChatAttachments,
     navigation: Navigation,
     startup: BackendStartup,
     retryStartup: (Boolean) -> Unit,
@@ -186,7 +188,7 @@ private fun Frontend(
                 BackendStartupPage(startup, retryStartup)
                 return@Surface
             }
-            ComponentEnvironment(displaySettings = state.display) {
+            ComponentEnvironment(displaySettings = state.display, attachments = attachments) {
                 val toaster = LocalToaster.current
                 androidx.compose.runtime.LaunchedEffect(state.workspaceError) {
                     state.workspaceError?.let { message ->

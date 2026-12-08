@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from .environment_selection import TurnEnvironmentSnapshot
 from .model_info import ModelInfo
@@ -14,12 +14,17 @@ from .tool_name import ToolName
 from .tool_types import ToolCall, ToolFailureKind, ToolSpecification
 from .turn_context import TurnContext
 
+if TYPE_CHECKING:
+    from .file_tools import ImageToolResult
+
 
 @dataclass(frozen=True, slots=True)
 class UserMessage:
     text: str = field(repr=False)
     message_id: str | None = field(default=None, compare=False)
     display: dict | None = field(default=None, compare=False, repr=False)
+    image_paths: tuple[str, ...] = field(default=(), repr=False)
+    images: tuple[ImageToolResult, ...] = field(default=(), compare=False, repr=False)
 
 
 class AssistantPhase(Enum):

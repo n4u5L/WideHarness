@@ -9,7 +9,9 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+from uuid import UUID, uuid4
 
 from .conversation_codec import decode_item, encode_item
 from .model_client import AssistantMessage, ConversationItem, TurnInterrupted, UserMessage
@@ -122,9 +124,10 @@ def _json(value: Any) -> str:
 class ThreadStore:
     """Own the database connection on the backend event loop."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, image_directory: Path | None = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._path = path
+        self._image_directory = image_directory.resolve() if image_directory is not None else None
         self._db = sqlite3.connect(path)
         self._db.row_factory = sqlite3.Row
         try:
@@ -141,6 +144,27 @@ class ThreadStore:
 
     def close(self) -> None:
         self._db.close()
+
+    def user_message(self, text: str, message_id: str | None, display: dict | None) -> UserMessage:
+        paths: list[str] = []
+        if self._image_directory is not None and display is not None:
+            for part in display.get("parts", ()):
+                if not isinstance(part, dict) or part.get("type") != "image":
+                    continue
+                url = part.get("url")
+                if not isinstance(url, str):
+                    raise ValueError("无效的聊天图片地址")
+                uri = urlsplit(url)
+                path = Path(url2pathname(uri.path))
+                if uri.scheme != "file" or uri.netloc or path.parent != self._image_directory:
+                    raise ValueError("图片必须通过聊天附件选择器导入")
+                try:
+                    if str(UUID(path.name)) != path.name:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("无效的聊天图片文件名") from None
+                paths.append(str(path))
+        return UserMessage(text, message_id, display, tuple(paths))
 
     @contextmanager
     def read_snapshot(self) -> Iterator["ThreadStore"]:
@@ -409,7 +433,8 @@ class ThreadStore:
             if existing is not None:
                 conflicts.append(message_id)
                 continue
-            self._insert_user_message(thread_id, turn_id, UserMessage(text, message_id), display)
+            message = self.user_message(text, message_id, json.loads(display) if display else None)
+            self._insert_user_message(thread_id, turn_id, message, display)
             self._db.execute("DELETE FROM pending_inputs WHERE seq = ?", (seq,))
         return conflicts
 
@@ -481,7 +506,7 @@ class ThreadStore:
             message_seq = self._ensure_message(thread_id, display["id"], None, role)
             self._db.execute("UPDATE messages SET display = ?, search_text = ? WHERE seq = ?",
                              (_json(display), text, message_seq))
-            item = UserMessage(text) if role == "user" else AssistantMessage(text)
+            item = self.user_message(text, None, display) if role == "user" else AssistantMessage(text)
             first = self._db.execute(
                 "SELECT seq FROM items WHERE message_seq = ? ORDER BY seq LIMIT 1", (message_seq,),
             ).fetchone()

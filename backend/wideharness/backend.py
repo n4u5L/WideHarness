@@ -20,7 +20,7 @@ from uuid import uuid4
 import httpx
 
 from .action_admission import ActionReview
-from .compaction import ContextBudgetError
+from .compaction import ContextBudgetError, ImageInputError
 from .environment_selection import Environment, EnvironmentConfig, TurnEnvironmentRequest, TurnEnvironmentSelection
 from .file_tools import ImageToolResult
 from .message_stats import MessageStats
@@ -117,6 +117,7 @@ class _RunningTurn:
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] = field(init=False)
     cleanup: asyncio.Task[None] | None = None
+    accepts_images: bool = False
     stats: dict[str, MessageStats] = field(default_factory=dict)
     responses: int = 0
 
@@ -190,6 +191,7 @@ class Backend:
         database_path: Path, database_lock: BinaryIO, allow_login_shell: bool = True,
         approval_available: bool = False, event_sink: Callable[[dict[str, Any]], None] | None = None,
         report_turn_cleanup: bool = False,
+        image_directory: Path | None = None,
     ) -> None:
         self._executor = executor
         self._environment_id = environment_id
@@ -202,7 +204,7 @@ class Backend:
         self._clients: dict[str, ModelAdapter] = {}
         self._database_lock = database_lock
         try:
-            self._store = ThreadStore(database_path)
+            self._store = ThreadStore(database_path, image_directory=image_directory)
             try:
                 self._replay_secret = self._store.native_replay_secret()
                 self._threads = ThreadManager(self._store, self._review_tool if approval_available else None)
@@ -457,7 +459,10 @@ class Backend:
             raise ValueError("invalid user message ID")
         if display is not None and display.get("role") != "user":
             raise ValueError("the submitted message must have the user role")
-        user_input = UserMessage(submission.text, message_id=message_id)
+        user_input = self._store.user_message(submission.text, message_id, display)
+        accepts_images = InputModality.IMAGE in (model.input_modalities or ())
+        if user_input.image_paths and not accepts_images:
+            raise ValueError("当前模型不支持图片")
         self._store.begin_turn(
             thread_id, turn_id, user_input=user_input, display=display, title=submission.title,
             reasoning_level=submission.chat_reasoning_level, workspace_id=submission.workspace_id, context={
@@ -471,7 +476,7 @@ class Backend:
                 "supports_image_detail_original": model.supports_image_detail_original,
             },
         )
-        running = _RunningTurn(turn_id=turn_id, admitted=loop.create_future())
+        running = _RunningTurn(turn_id=turn_id, admitted=loop.create_future(), accepts_images=accepts_images)
         self._running[thread_id] = running
         running.task = loop.create_task(self._run(
             session, turn, user_input, running, client,
@@ -517,7 +522,10 @@ class Backend:
         admitted = await asyncio.shield(running.admitted)
         if not admitted or running.cancel.is_set() or running.task.done():
             return False
-        return self._thread(thread_id).steer_turn(turn_id, UserMessage(text, message_id, display))
+        message = self._store.user_message(text, message_id, display)
+        if message.image_paths and not running.accepts_images:
+            raise ValueError("当前模型不支持图片")
+        return self._thread(thread_id).steer_turn(turn_id, message)
 
     def cancel_turn(self, *, thread_id: str, turn_id: str) -> dict[str, Any]:
         self._require_open()
@@ -775,6 +783,8 @@ class Backend:
                     code = "tool_effect_unknown"
                 case ContextBudgetError():
                     code = "context_budget"
+                case ImageInputError():
+                    code = "image_input"
                 case NoTurnResult():
                     code = "no_turn_result"
                 case UnfinishedToolActions():
@@ -784,7 +794,7 @@ class Backend:
                 case _:
                     code = "internal"
             outcome = {"event": "turn_failed", "error": code}
-            if isinstance(error, (ContextBudgetError, NoTurnResult, UnfinishedToolActions)):
+            if isinstance(error, (ContextBudgetError, ImageInputError, NoTurnResult, UnfinishedToolActions)):
                 outcome["reason"] = str(error)
             _LOG.error(
                 "Turn failed: error=%s thread_id=%r turn_id=%r\n%s",
