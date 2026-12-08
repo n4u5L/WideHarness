@@ -89,7 +89,7 @@ def load_image(path: Path, *, original: bool) -> ImageToolResult:
     try:
         from PIL import Image, ImageOps
     except ImportError as error:
-        raise RespondToModel("view_image requires Termux's python-pillow package") from error
+        raise RespondToModel("view_image requires Pillow") from error
 
     if not path.is_file() or path.stat().st_size > _MAX_SOURCE_BYTES:
         raise RespondToModel("Expected a supported local image file of at most 20 MiB")

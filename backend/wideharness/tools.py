@@ -5,6 +5,7 @@ from types import MappingProxyType
 
 from .environment_selection import TurnEnvironmentSnapshot
 from .features import Feature, Features
+from .exec_process import LocalExecBackend
 from .file_tools import patch_tool, view_image_tool
 from .model_info import ConfigShellToolType, InputModality, ModelInfo
 from .tool_name import ToolName
@@ -38,15 +39,18 @@ def _local_tools(
     environment_count = len(environments.environments)
     multi_environment = environment_count > 1
     interactive = features.enabled(Feature.UNIFIED_EXEC)
+    primary = environments.primary()
+    executors = [entry.environment for entry in environments.turn_environments()
+                 if isinstance(entry.environment, LocalExecBackend) and not entry.environment.is_remote()]
     if (
-        features.enabled(Feature.SHELL_TOOL)
+        executors and features.enabled(Feature.SHELL_TOOL)
         and model.shell_type is not ConfigShellToolType.DISABLED
         and (not policy.require_unified_exec or interactive)
     ):
-        primary = environments.primary()
         exec_handler = ExecCommandHandler(
             options=ExecCommandHandlerOptions(
-                allow_tty=interactive and features.enabled(Feature.UNIFIED_EXEC_TTY),
+                allow_tty=(interactive and features.enabled(Feature.UNIFIED_EXEC_TTY)
+                           and any(getattr(executor, "supports_tty", False) for executor in executors)),
                 exec_permission_approvals_enabled=(
                     features.enabled(Feature.EXEC_PERMISSION_APPROVALS) and policy.expose_additional_permissions
                 ),

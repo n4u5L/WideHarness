@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import posixpath
 from dataclasses import dataclass, fields, replace
 from enum import Enum
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath
 from typing import Any
 
 from .environment_selection import EnvironmentUnavailableError, TurnEnvironment
-from .exec_process import LocalExecBackend, UnifiedExecError
+from .exec_process import LocalExecBackend, ProcessNotStarted, UnifiedExecError
 from .process_manager import (
     ExecCommandCleanupError, ExecCommandToolOutput, ShellBatchOutput, ShellCommandResult, WriteStdinRequest,
 )
@@ -111,7 +110,7 @@ class ExecCommandArgs:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResolvedCommand:
-    command: tuple[str, str, str]
+    command: tuple[str, ...]
     shell: ShellInvocation
 
 
@@ -130,7 +129,7 @@ def get_command(
             if args.shell is None
             else environment.get_shell_by_model_provided_path(args.shell)
         )
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise RespondToModel(str(error)) from error
 
     return ResolvedCommand(
@@ -144,7 +143,7 @@ class PreparedExecCommand:
     turn_environment: TurnEnvironment
     resolved: ResolvedCommand
     hook_command: str
-    cwd: PurePosixPath
+    cwd: PurePath
     tty: bool
     yield_time_ms: int
     max_output_tokens: int | None
@@ -156,7 +155,7 @@ class PreparedExecCommand:
         return self.resolved.command[0]
 
     @property
-    def argv(self) -> tuple[str, str, str]:
+    def argv(self) -> tuple[str, ...]:
         """The full argument vector, including argv[0]."""
         return self.resolved.command
 
@@ -165,7 +164,7 @@ class PreparedExecCommand:
 class ParsedExecCommand:
     turn_environment: TurnEnvironment
     args: ExecCommandArgs
-    cwd: PurePosixPath
+    cwd: PurePath
 
     @classmethod
     def parse(
@@ -174,7 +173,7 @@ class ParsedExecCommand:
         cwd = resolve_workdir(args.workdir, turn_environment)
         if not Path(cwd).is_dir():
             raise RespondToModel("workdir must be an existing directory")
-        if args.tty and not allow_tty:
+        if args.tty and (not allow_tty or not getattr(turn_environment.environment, "supports_tty", False)):
             raise RespondToModel("TTY execution is disabled by config; omit `tty` or set it to false.")
         return cls(turn_environment=turn_environment, args=args, cwd=cwd)
 
@@ -211,14 +210,19 @@ class ParsedExecCommand:
         )
 
 
-def resolve_workdir(workdir: str | None, turn_environment: TurnEnvironment) -> PurePosixPath:
+def resolve_workdir(workdir: str | None, turn_environment: TurnEnvironment) -> PurePath:
     base = turn_environment.selection.cwd
     if "\0" in (workdir or "") or "\0" in str(base):
         raise RespondToModel("workdir must not contain null characters")
     if not workdir:
         return base
-    # Match PathUri's lexical POSIX join without consulting the local filesystem.
-    return PurePosixPath(posixpath.normpath("/" + str(base / workdir).lstrip("/")))
+    environment = turn_environment.environment
+    if not isinstance(environment, LocalShellEnvironment):
+        raise RespondToModel("the selected environment does not support local shell execution")
+    try:
+        return environment.resolve_workdir(base, workdir)
+    except ValueError as error:
+        raise RespondToModel(str(error)) from error
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -314,6 +318,8 @@ class ExecCommandHandler:
                 prepared, call_id=invocation.call.call_id, turn_token=invocation.cancellation_token,
                 check_admission=invocation.check_admission,
             )
+        except ProcessNotStarted as error:
+            raise RespondToModel(str(error), ToolFailureKind.NOT_STARTED) from error
         except UnifiedExecError as error:
             raise ToolEffectUnknown(
                 f"exec_command could not verify its effects: {error}",
@@ -370,6 +376,8 @@ class ExecCommandHandler:
                     call_id=invocation.call.call_id, turn_token=invocation.cancellation_token,
                     check_admission=invocation.check_admission,
                 )
+            except ProcessNotStarted as error:
+                return ShellBatchOutput(tuple(results), not_started=not_started + 1, error=str(error))
             except UnifiedExecError as error:
                 if isinstance(error, ExecCommandCleanupError):
                     results.append(_shell_command_result(error.output))

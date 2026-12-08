@@ -6,7 +6,7 @@ from asyncio import FIRST_COMPLETED, Event, Future, Task, create_task, gather, w
 from collections.abc import Awaitable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from pathlib import PurePosixPath
+from pathlib import PurePath
 from typing import Protocol, runtime_checkable
 
 
@@ -17,12 +17,12 @@ class Environment(Protocol):
     def is_remote(self) -> bool: ...
 
 
-def _validate_workspace_roots(workspace_roots: tuple[PurePosixPath, ...]) -> None:
+def _validate_workspace_roots(workspace_roots: tuple[PurePath, ...]) -> None:
     if not isinstance(workspace_roots, tuple):
         raise TypeError("workspace_roots must be a tuple")
     for root in workspace_roots:
-        if not isinstance(root, PurePosixPath):
-            raise TypeError("workspace roots must be POSIX paths")
+        if not isinstance(root, PurePath):
+            raise TypeError("workspace roots must be paths")
         if not root.is_absolute():
             raise ValueError("workspace roots must be absolute")
 
@@ -36,7 +36,7 @@ class UnresolvedEnvironmentConfig(Enum):
 class EnvironmentConfig:
     """The resolved workspace and command settings for an attachment."""
 
-    workspace_roots: tuple[PurePosixPath, ...] = ()
+    workspace_roots: tuple[PurePath, ...] = ()
     allow_login_shell: bool = True
 
     def __post_init__(self) -> None:
@@ -63,8 +63,8 @@ class TurnEnvironmentSelection:
     """An executor ID and the paths selected for it."""
 
     environment_id: str
-    cwd: PurePosixPath
-    workspace_roots: tuple[PurePosixPath, ...] = ()
+    cwd: PurePath
+    workspace_roots: tuple[PurePath, ...] = ()
     config: EnvironmentConfigState = UnresolvedEnvironmentConfig.FROM_THREAD
 
     def __post_init__(self) -> None:
@@ -72,8 +72,8 @@ class TurnEnvironmentSelection:
             raise TypeError("environment_id must be a string")
         if not self.environment_id.strip():
             raise ValueError("environment_id must not be blank")
-        if not isinstance(self.cwd, PurePosixPath):
-            raise TypeError("cwd must be a POSIX path")
+        if not isinstance(self.cwd, PurePath):
+            raise TypeError("cwd must be a path")
         if not self.cwd.is_absolute():
             raise ValueError("cwd must be absolute")
         _validate_workspace_roots(self.workspace_roots)
@@ -279,7 +279,7 @@ class TurnEnvironmentSnapshot:
             None,
         )
 
-    def primary_workspace_roots(self) -> tuple[PurePosixPath, ...]:
+    def primary_workspace_roots(self) -> tuple[PurePath, ...]:
         if self.environments:
             return self.environments[0].selection.workspace_roots
         return ()

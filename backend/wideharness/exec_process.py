@@ -194,3 +194,7 @@ class UnifiedExecProcess:
 
 class UnifiedExecError(RuntimeError):
     """A process lifecycle failure before tool-result conversion."""
+
+
+class ProcessNotStarted(UnifiedExecError):
+    """The executor confirmed that the target process never started."""

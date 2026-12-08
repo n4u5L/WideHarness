@@ -1,6 +1,7 @@
 """Startup limits on which tools a thread can register and expose."""
 
 from dataclasses import dataclass
+from typing import Any
 
 from .tool_name import ToolName
 
@@ -48,3 +49,31 @@ class ToolPolicy:
         if not isinstance(tool, ToolName):
             raise TypeError("tool must be a ToolName")
         return self.allowed_tools is None or tool in self.allowed_tools
+
+    @classmethod
+    def from_data(cls, data: dict[str, Any]) -> "ToolPolicy":
+        if not isinstance(data, dict):
+            raise TypeError("tool_policy must be an object")
+        fields = dict(data)
+        for name in ("allowed_tools", "approval_required_tools"):
+            if name not in fields or fields[name] is None and name == "allowed_tools":
+                continue
+            values = fields[name]
+            if not isinstance(values, list):
+                raise TypeError(f"{name} must be a list of tool names")
+            fields[name] = frozenset(ToolName(name=value) if isinstance(value, str) else ToolName(**value)
+                                     for value in values)
+        return cls(**fields)
+
+    def as_data(self) -> dict[str, Any]:
+        def names(tools: frozenset[ToolName]) -> list[dict[str, str | None]]:
+            return [{"name": tool.name, "namespace": tool.namespace}
+                    for tool in sorted(tools, key=lambda tool: (tool.namespace or "", tool.name))]
+
+        return {
+            "allowed_tools": None if self.allowed_tools is None else names(self.allowed_tools),
+            "approval_required_tools": names(self.approval_required_tools),
+            "require_managed_sandbox": self.require_managed_sandbox,
+            "require_unified_exec": self.require_unified_exec,
+            "expose_additional_permissions": self.expose_additional_permissions,
+        }

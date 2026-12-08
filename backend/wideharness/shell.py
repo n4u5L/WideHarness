@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import posixpath
+import shutil
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Protocol, runtime_checkable
 
 
@@ -26,15 +28,27 @@ class Shell:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ShellInvocation:
-    shell: Shell
+    shell: CommandShell
     use_login_shell: bool
 
 
 @runtime_checkable
-class LocalShellEnvironment(Protocol):
-    def default_user_shell(self) -> Shell: ...
+class CommandShell(Protocol):
+    def derive_exec_args(self, command: str, use_login_shell: bool) -> tuple[str, ...]: ...
 
-    def get_shell_by_model_provided_path(self, shell_path: str, /) -> Shell: ...
+
+@runtime_checkable
+class LocalShellEnvironment(Protocol):
+    def default_user_shell(self) -> CommandShell: ...
+
+    def get_shell_by_model_provided_path(self, shell_path: str, /) -> CommandShell: ...
+
+    def resolve_workdir(self, base: PurePath, workdir: str) -> PurePath: ...
+
+
+class PosixWorkdir:
+    def resolve_workdir(self, base: PurePath, workdir: str) -> PurePosixPath:
+        return PurePosixPath(posixpath.normpath("/" + str(base / workdir).lstrip("/")))
 
 
 def detect_shell_type(shell_path: str | PurePosixPath) -> ShellType | None:
@@ -51,7 +65,7 @@ def detect_shell_type(shell_path: str | PurePosixPath) -> ShellType | None:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class TermuxShellEnvironment:
+class TermuxShellEnvironment(PosixWorkdir):
     """Shell discovery bound to the local executor's startup configuration.
 
     Use its Termux PREFIX, absolute PATH entries and optional configured user
@@ -127,3 +141,28 @@ def _is_executable(path: PurePosixPath) -> bool:
         return local_path.is_file() and os.access(local_path, os.X_OK)
     except OSError:
         return False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LinuxShellEnvironment(PosixWorkdir):
+    search_path: str
+    user_shell: Path | None = None
+
+    def is_remote(self) -> bool:
+        return False
+
+    def default_user_shell(self) -> Shell:
+        if self.user_shell is not None:
+            kind = detect_shell_type(self.user_shell)
+            if kind is not None and _is_executable(self.user_shell):
+                return Shell(shell_type=kind, shell_path=self.user_shell)
+        return self.get_shell_by_model_provided_path("bash")
+
+    def get_shell_by_model_provided_path(self, shell_path: str, /) -> Shell:
+        kind = detect_shell_type(shell_path)
+        if kind is not None and (path := shutil.which(kind.value, path=self.search_path)):
+            return Shell(shell_type=kind, shell_path=PurePosixPath(path))
+        fallback = PurePosixPath("/bin/sh")
+        if not _is_executable(fallback):
+            raise FileNotFoundError("Linux fallback shell is not executable: /bin/sh")
+        return Shell(shell_type=ShellType.SH, shell_path=fallback)

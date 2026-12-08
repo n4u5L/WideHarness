@@ -1,7 +1,7 @@
 """Encode typed model history as SQLite row payloads."""
 
 from dataclasses import asdict
-from pathlib import PurePosixPath
+from pathlib import Path
 from typing import Any, assert_never
 
 from .exec_process import CapturedStream
@@ -67,7 +67,7 @@ def _decode_result(result: list) -> object:
         return ExecCommandToolOutput(**{
             **data, "raw_output": CapturedStream(**data["raw_output"]),
             "stderr": CapturedStream(**data["stderr"]) if data.get("stderr") is not None else None,
-            "tool_cwd": PurePosixPath(data["tool_cwd"]),
+            "tool_cwd": Path(data["tool_cwd"]),
         })
     if kind == "shell_batch":
         return ShellBatchOutput(

@@ -6,7 +6,7 @@ from asyncio import Event
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from pathlib import PurePosixPath
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -114,7 +114,7 @@ class Session:
         *,
         thread_id: str,
         agent_control: AgentControl,
-        working_directory: PurePosixPath,
+        working_directory: PurePath,
         store: ThreadStore,
         selected_model: ModelSelection | None = None,
         tool_policy: ToolPolicy | None = None,
@@ -130,8 +130,8 @@ class Session:
             raise ValueError("thread_id must not be blank")
         if not isinstance(agent_control, AgentControl):
             raise TypeError("agent_control must be an AgentControl")
-        if not isinstance(working_directory, PurePosixPath):
-            raise TypeError("working_directory must be a POSIX path")
+        if not isinstance(working_directory, PurePath):
+            raise TypeError("working_directory must be a path")
         if not working_directory.is_absolute():
             raise ValueError("working_directory must be absolute")
         if tool_policy is not None and not isinstance(tool_policy, ToolPolicy):
@@ -167,7 +167,7 @@ class Session:
         return self._agent_control.session_id
 
     @property
-    def working_directory(self) -> PurePosixPath:
+    def working_directory(self) -> PurePath:
         return self._working_directory
 
     @property

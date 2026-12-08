@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from pathlib import PurePosixPath
+from pathlib import PurePath
 from typing import TYPE_CHECKING
 
 from .action_admission import ActionGate, ReviewAction
@@ -31,7 +31,7 @@ class ThreadManager:
         self,
         *,
         thread_id: str,
-        working_directory: PurePosixPath,
+        working_directory: PurePath,
         selected_model: ModelSelection | None = None,
         parent_thread_id: str | None = None,
         tool_policy: ToolPolicy | None = None,

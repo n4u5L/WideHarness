@@ -7,7 +7,7 @@ import random
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import PurePath
 from typing import TYPE_CHECKING
 
 from .exec_process import CapturedStream, LocalExecBackend, SplitOutputProcess, UnifiedExecError, UnifiedExecProcess
@@ -68,7 +68,7 @@ class ExecCommandToolOutput:
     process_id: int | None
     exit_code: int | None
     hook_command: str = field(repr=False)
-    tool_cwd: PurePosixPath
+    tool_cwd: PurePath
     timed_out: bool = False
     stderr: CapturedStream | None = field(default=None, repr=False)
 

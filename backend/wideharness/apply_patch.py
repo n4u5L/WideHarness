@@ -389,6 +389,11 @@ def _verify(patch: Patch, cwd: Path, workspace_roots: tuple[Path, ...] | None) -
     overlay: dict[Path, str | None] = {}
     for hunk in patch.hunks:
         path = cwd / hunk.path
+        if workspace_roots is not None and path.drive:
+            relative = path.parts[1:]
+            if path.is_reserved() or any(":" in part or (part not in (".", "..") and part.endswith((".", " ")))
+                                         for part in relative):
+                raise PatchError(f"Invalid Windows workspace file path: {hunk.path}")
         # An unlink removes the last path component, while a write follows it.
         if hunk.operation == "Delete":
             target = path.parent.resolve() / path.name

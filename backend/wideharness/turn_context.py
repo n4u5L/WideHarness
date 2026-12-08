@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import PurePath
 
 from .environment_selection import TurnEnvironmentSnapshot
 from .model_info import ModelInfo, ReasoningLevel
@@ -20,7 +20,7 @@ class TurnContext:
     thread_id: str
     session_id: str
     sub_id: str
-    working_directory: PurePosixPath
+    working_directory: PurePath
     model_selection: ModelSelection
     model_info: ModelInfo
     initial_environments: TurnEnvironmentSnapshot = field(default_factory=TurnEnvironmentSnapshot)
@@ -37,8 +37,8 @@ class TurnContext:
             if not value.strip():
                 raise ValueError(f"{name} must not be blank")
 
-        if not isinstance(self.working_directory, PurePosixPath):
-            raise TypeError("working_directory must be a POSIX path")
+        if not isinstance(self.working_directory, PurePath):
+            raise TypeError("working_directory must be a path")
         if not self.working_directory.is_absolute():
             raise ValueError("working_directory must be absolute")
         if not isinstance(self.model_selection, ModelSelection):

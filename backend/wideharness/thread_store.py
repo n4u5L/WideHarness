@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS threads (
     cwd TEXT,
     session_id TEXT,
     shell_tools INTEGER,
+    tool_policy TEXT,
     forked_from TEXT,
     created_at TEXT NOT NULL
 );
@@ -122,19 +124,38 @@ class ThreadStore:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        self._path = path
         self._db = sqlite3.connect(path)
         self._db.row_factory = sqlite3.Row
         try:
             self._db.create_function("casefold", 1, str.casefold, deterministic=True)
             self._db.execute("PRAGMA foreign_keys = ON")
             self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.execute("PRAGMA synchronous = FULL")
             self._db.executescript(_SCHEMA)
+            if not any(row[1] == "tool_policy" for row in self._db.execute("PRAGMA table_info(threads)")):
+                self._db.execute("ALTER TABLE threads ADD COLUMN tool_policy TEXT")
         except BaseException:
             self._db.close()
             raise
 
     def close(self) -> None:
         self._db.close()
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator["ThreadStore"]:
+        # The owner connection is the only writer. A bounded-lifetime streaming
+        # reader must pin its own snapshot while commands mutate the live store.
+        reader = object.__new__(ThreadStore)
+        reader._path = self._path
+        reader._db = sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True)
+        try:
+            reader._db.row_factory = sqlite3.Row
+            reader._db.create_function("casefold", 1, str.casefold, deterministic=True)
+            reader._db.execute("BEGIN")
+            yield reader
+        finally:
+            reader.close()
 
     def native_replay_secret(self) -> bytes:
         with self._db:
@@ -259,9 +280,11 @@ class ThreadStore:
                 raise ValueError("turn or user message ID already identifies a message")
             self._db.execute(
                 """UPDATE threads SET title = CASE WHEN title = '' THEN ? ELSE title END,
-                   reasoning_level = coalesce(?, reasoning_level), cwd = ?, session_id = ?, shell_tools = ?
+                   reasoning_level = coalesce(?, reasoning_level), cwd = ?, session_id = ?, shell_tools = ?,
+                   tool_policy = ?
                    WHERE id = ?""",
-                (title, reasoning_level, context["cwd"], context["session_id"], context["shell_tools"], thread_id),
+                (title, reasoning_level, context["cwd"], context["session_id"], context["shell_tools"],
+                 _json(context["tool_policy"]), thread_id),
             )
             self._db.execute(
                 "INSERT INTO turns (thread_id, id, context, started_at) VALUES (?, ?, ?, ?)",
@@ -506,8 +529,9 @@ class ThreadStore:
                 raise ValueError("unknown fork message")
             self._db.execute(
                 """INSERT INTO threads (id, title, pinned, reasoning_level, cwd, session_id, shell_tools,
-                   forked_from, created_at)
-                   SELECT ?, title, pinned, reasoning_level, cwd, ?, shell_tools, id, ? FROM threads WHERE id = ?""",
+                   tool_policy, forked_from, created_at)
+                   SELECT ?, title, pinned, reasoning_level, cwd, ?, shell_tools, tool_policy, id, ?
+                   FROM threads WHERE id = ?""",
                 (target, target, _timestamp(), source),
             )
             self._db.execute(

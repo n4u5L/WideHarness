@@ -1,4 +1,4 @@
-"""Local POSIX pipe and PTY transports for a Termux execution environment."""
+"""Local POSIX pipe and PTY transports for Linux and Android."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar
 
-from .shell import TermuxShellEnvironment
+from .shell import LinuxShellEnvironment, TermuxShellEnvironment
 
 if TYPE_CHECKING:
     from .unified_exec import PreparedExecCommand
@@ -34,12 +34,22 @@ _PLATFORM_VARIABLES = frozenset({
 })
 
 
+class PosixExec:
+    supports_split_output: ClassVar[bool] = True
+    supports_tty: ClassVar[bool] = True
+
+    async def start_process(self, prepared: PreparedExecCommand, /) -> _LocalProcess:
+        if prepared.turn_environment.environment is not self:
+            raise ValueError("prepared command belongs to a different execution environment")
+        env = self._child_environment(prepared)
+        return await (_spawn_pty if prepared.tty else _spawn_pipe)(prepared, env)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
-class TermuxExecEnvironment(TermuxShellEnvironment):
+class TermuxExecEnvironment(TermuxShellEnvironment, PosixExec):
     """A local executor with an immutable, trusted startup environment."""
 
     platform_environment: Mapping[str, str] = field(default_factory=dict, repr=False)
-    supports_split_output: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         TermuxShellEnvironment.__post_init__(self)
@@ -72,15 +82,14 @@ class TermuxExecEnvironment(TermuxShellEnvironment):
             "GH_PAGER": "cat",
         }
 
-    async def start_process(self, prepared: PreparedExecCommand, /) -> _LocalProcess:
-        if prepared.turn_environment.environment is not self:
-            raise ValueError("prepared command belongs to a different execution environment")
-        if os.name != "posix":
-            raise OSError(errno.ENOSYS, "local execution requires a POSIX host")
-        env = self._child_environment(prepared)
-        if prepared.tty:
-            return await _spawn_pty(prepared, env)
-        return await _spawn_pipe(prepared, env)
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LinuxExecEnvironment(LinuxShellEnvironment, PosixExec):
+    platform_environment: Mapping[str, str] = field(repr=False)
+
+    def _child_environment(self, prepared: PreparedExecCommand) -> dict[str, str]:
+        return {**self.platform_environment, "PATH": self.search_path, "PWD": str(prepared.cwd),
+                "TERM": "xterm-256color" if prepared.tty else "dumb", "GIT_PAGER": "cat"}
 
 
 class _Fd:
