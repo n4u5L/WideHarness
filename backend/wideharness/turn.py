@@ -93,6 +93,7 @@ async def _run_turn(
                     session, step, cancellation_token,
                     features=features, pending_input=active_turn.input_ready,
                     max_stream_retries=max_stream_retries, settle_response=settle_response,
+                    defer_for_pending_input=can_deliver_pending,
                 )
                 # This check and leaving turn_scope do not yield. Admission either sees
                 # this turn with pending work or sees that it has closed.

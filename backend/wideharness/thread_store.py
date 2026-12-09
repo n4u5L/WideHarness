@@ -394,6 +394,15 @@ class ThreadStore:
             json.loads(row["outcome"]) if row["outcome"] is not None else None
         )
 
+    def input_delivery(self, thread_id: str, message_id: str) -> str | None:
+        row = self._db.execute(
+            """SELECT 'queued' FROM pending_inputs WHERE thread_id = ? AND message_id = ?
+               UNION ALL SELECT 'committed' FROM messages WHERE thread_id = ? AND id = ? AND role = 'user'
+               LIMIT 1""",
+            (thread_id, message_id, thread_id, message_id),
+        ).fetchone()
+        return row[0] if row is not None else None
+
     def finish_turn(self, thread_id: str, turn_id: str, outcome: dict[str, Any]) -> bool:
         with self._db:
             updated = self._db.execute(

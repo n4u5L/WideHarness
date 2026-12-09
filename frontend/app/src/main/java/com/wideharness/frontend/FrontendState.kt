@@ -56,6 +56,16 @@ internal data class Conversation(
 
 internal data class Workspace(val id: String, val name: String)
 
+internal enum class UserMessageDelivery {
+    Submitting, Queued, Unconfirmed, Rejected,
+}
+
+internal data class OutgoingUserMessage(
+    val message: UIMessage,
+    val appended: Boolean,
+    val delivery: UserMessageDelivery = UserMessageDelivery.Submitting,
+)
+
 internal class FrontendState(
     private val scope: CoroutineScope,
     private val backendClient: BackendClient,
@@ -66,7 +76,6 @@ internal class FrontendState(
     private class BackendTurn(val id: String, val config: BackendModelConfig) {
         val submitted = CompletableDeferred<BackendClient.TurnInput?>()
         val finished = CompletableDeferred<Unit>()
-        val pending = mutableStateListOf<String>()
         val responseRevisions = mutableSetOf<Long>()
         var deleted = false
         var admitted = false
@@ -80,6 +89,13 @@ internal class FrontendState(
             return assistant
         }
     }
+
+    private data class PendingInput(
+        val conversationId: String,
+        val turnId: String,
+        val config: BackendModelConfig,
+        val outgoing: OutgoingUserMessage,
+    )
 
     private class AssistantDraft(val id: String) {
         private data class TextDraft(val index: Int, val start: Int)
@@ -151,6 +167,7 @@ internal class FrontendState(
     private val loadedMessages = mutableStateMapOf<String, Boolean>()
     private val conversationLock = Mutex()
     private val pendingInputLock = Mutex()
+    private val pendingInputs = mutableStateMapOf<String, PendingInput>()
     private val activeTurns = mutableStateMapOf<String, BackendTurn>()
     private val preparingTurns = mutableStateMapOf<String, Boolean>()
     private val failedForegroundInputs = mutableStateMapOf<String, UIMessage>()
@@ -338,13 +355,25 @@ internal class FrontendState(
 
     fun hasUnconfirmedTurn(conversationId: String): Boolean = conversationId in unconfirmedTurns
 
-    fun queuedInputCount(conversationId: String): Int = activeTurns[conversationId]?.pending?.size ?: 0
+    fun outgoingUserMessages(conversationId: String): List<OutgoingUserMessage> =
+        pendingInputs.values.filter { it.conversationId == conversationId }.map { it.outgoing }
+            .sortedBy { it.message.createdAt }
+
+    private fun trackInput(conversationId: String, turn: BackendTurn, message: UIMessage, appended: Boolean) {
+        pendingInputs[message.id] = PendingInput(conversationId, turn.id, turn.config, OutgoingUserMessage(message, appended))
+    }
+
+    private fun updateInputDelivery(messageId: String, delivery: UserMessageDelivery) {
+        val pending = pendingInputs[messageId] ?: return
+        pendingInputs[messageId] = pending.copy(outgoing = pending.outgoing.copy(delivery = delivery))
+    }
 
     fun startBackendTurn(conversation: Conversation, message: UIMessage, config: BackendModelConfig) {
         val conversationId = conversation.id
         if (isBackendTurnActive(conversationId) || !hasLoadedMessages(conversationId)) return
         val turn = BackendTurn(Uuid.random().toString(), config)
         val stored = conversations.any { it.id == conversationId }
+        trackInput(conversationId, turn, message, appended = false)
         activeTurns[conversationId] = turn
         preparingTurns[conversationId] = true
         failedForegroundInputs.remove(conversationId)
@@ -363,6 +392,7 @@ internal class FrontendState(
                     generation.awaitForeground()
                 } catch (error: IOException) {
                     if (!turn.deleted) {
+                        pendingInputs.remove(message.id)
                         failedForegroundInputs[conversationId] = message
                         backendErrors[conversationId] = error.message ?: "无法启动聊天前台服务"
                     }
@@ -388,6 +418,7 @@ internal class FrontendState(
                                 latest.messages + message
                             },
                         ))
+                        pendingInputs.remove(message.id)
                         loadedMessages[conversationId] = true
                         turn.admitted = true
                         turn.submitted.complete(input)
@@ -398,7 +429,11 @@ internal class FrontendState(
                 turn.needsOutcomeCheck = turn.needsOutcomeCheck || missedEvents
             } catch (error: CancellationException) {
                 throw error
+            } catch (error: BackendRequestRejected) {
+                updateInputDelivery(message.id, UserMessageDelivery.Rejected)
+                if (!turn.deleted) backendErrors[conversationId] = error.message ?: "发送被拒绝"
             } catch (error: Exception) {
+                updateInputDelivery(message.id, UserMessageDelivery.Unconfirmed)
                 turn.assistant.clearDrafts()
                 updateAssistantReply(conversationId, turn.assistant)
                 backendConnected = false
@@ -420,6 +455,7 @@ internal class FrontendState(
                                 }
                             }
                             if (needsHistory) loadStoredMessages(conversationId, recovery = conversation)
+                            reconcileInputDelivery(conversationId, recovery = conversation)
                         }
                     }
                 } catch (error: CancellationException) {
@@ -441,42 +477,89 @@ internal class FrontendState(
     fun appendBackendInput(conversationId: String, message: UIMessage) {
         val initial = activeTurns[conversationId] ?: return
         if (isPreparingTurn(conversationId)) return
-        initial.pending.add(message.id)
+        trackInput(conversationId, initial, message, appended = true)
         generation.retain(message.id)
         scope.launch {
             pendingInputLock.withLock {
                 var turn = initial
-                var accepted = false
                 try {
                     while (true) {
-                        val input = turn.submitted.await() ?: return@withLock
-                        if (initial.deleted || turn.deleted) return@withLock
-                        if (input.queue(message)) {
-                            accepted = true
+                        val input = turn.submitted.await()
+                        if (initial.deleted || turn.deleted || message.id !in pendingInputs) return@withLock
+                        if (input != null && input.queue(message)) {
+                            updateInputDelivery(message.id, UserMessageDelivery.Queued)
                             return@withLock
                         }
                         turn.finished.await()
-                        turn.pending.remove(message.id)
-                        if (initial.deleted || turn.deleted) return@withLock
+                        if (initial.deleted || turn.deleted || message.id !in pendingInputs) return@withLock
                         val next = activeTurns[conversationId]
                         if (next == null) {
-                            conversations.firstOrNull { it.id == conversationId }?.let { conversation ->
+                            val conversation = conversations.firstOrNull { it.id == conversationId }
+                            if (conversation != null && hasLoadedMessages(conversationId)) {
                                 startBackendTurn(conversation, message, initial.config)
+                            } else {
+                                updateInputDelivery(message.id, UserMessageDelivery.Rejected)
                             }
                             return@withLock
                         }
                         turn = next
-                        turn.pending.add(message.id)
+                        trackInput(conversationId, turn, message, appended = true)
                     }
                 } catch (error: CancellationException) {
                     throw error
+                } catch (error: BackendRequestRejected) {
+                    updateInputDelivery(message.id, UserMessageDelivery.Rejected)
+                    if (!turn.deleted) backendErrors[conversationId] = error.message ?: "追加消息被拒绝"
                 } catch (error: Exception) {
-                    if (!initial.deleted && !turn.deleted) backendErrors[conversationId] = error.message ?: "追加消息失败"
+                    updateInputDelivery(message.id, UserMessageDelivery.Unconfirmed)
+                    if (!turn.deleted) refreshInputDelivery(conversationId)
                 } finally {
-                    if (!accepted) turn.pending.remove(message.id)
                     generation.release(message.id)
                 }
             }
+        }
+    }
+
+    fun refreshInputDelivery(id: String, recovery: Conversation? = null) = changeConversation(id) {
+        reconcileInputDelivery(id, recovery = recovery?.takeIf { activeTurns[id] == null })
+    }
+
+    fun retryUserMessage(conversation: Conversation, messageId: String) {
+        val pending = pendingInputs[messageId] ?: return
+        if (pending.conversationId != conversation.id || pending.outgoing.delivery != UserMessageDelivery.Rejected) return
+        if (isBackendTurnActive(conversation.id)) {
+            appendBackendInput(conversation.id, pending.outgoing.message)
+        } else {
+            startBackendTurn(conversation, pending.outgoing.message, pending.config)
+        }
+    }
+
+    private suspend fun reconcileInputDelivery(id: String, recovery: Conversation? = null) {
+        var reload = false
+        for ((messageId, pending) in pendingInputs.toMap()) {
+            if (pending.conversationId != id || pending.outgoing.delivery != UserMessageDelivery.Unconfirmed) continue
+            val delivery = try {
+                backendClient.inputDelivery(id, pending.turnId, messageId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+            if (pendingInputs[messageId] != pending) continue
+            when (delivery) {
+                "missing" -> {
+                    updateInputDelivery(messageId, UserMessageDelivery.Rejected)
+                    if (!pending.outgoing.appended && unconfirmedTurns[id] == pending.turnId) {
+                        unconfirmedTurns.remove(id)
+                    }
+                }
+                "queued" -> updateInputDelivery(messageId, UserMessageDelivery.Queued)
+                "committed" -> reload = true
+            }
+        }
+        if (reload) {
+            val conversation = recovery ?: conversations.firstOrNull { it.id == id }?.takeIf { activeTurns[id] == null }
+            if (conversation != null) loadStoredMessages(id, recovery = conversation)
         }
     }
 
@@ -524,12 +607,12 @@ internal class FrontendState(
         when (event) {
             is TermuxTurnEvent.Started -> backendConnected = true
             is TermuxTurnEvent.UserMessageAppended -> {
-                turn.pending.remove(event.messageId)
                 val conversation = conversations.firstOrNull { it.id == conversationId } ?: return
                 val message = event.display ?: UIMessage.user(event.text).copy(id = event.messageId)
                 if (conversation.messages.none { it.id == message.id }) {
                     cacheConversation(conversation.copy(messages = conversation.messages + message))
                 }
+                if (pendingInputs[event.messageId]?.conversationId == conversationId) pendingInputs.remove(event.messageId)
                 return
             }
             is TermuxTurnEvent.AssistantTextDelta -> draft.appendTextDelta(event.messageId, event.text)
@@ -538,7 +621,7 @@ internal class FrontendState(
             is TermuxTurnEvent.ToolCall -> draft.addTool(event)
             is TermuxTurnEvent.ToolOutput -> draft.finishTool(event)
             is TermuxTurnEvent.Completed -> {
-                turn.needsRecovery = turn.pending.isNotEmpty() ||
+                turn.needsRecovery = pendingInputs.values.any { it.conversationId == conversationId && it.turnId == turn.id } ||
                     event.responseCount?.let { it != turn.responseRevisions.size } == true
                 val messages = conversations.firstOrNull { it.id == conversationId }?.messages.orEmpty()
                 if (draft.visibleParts().isNotEmpty() || messages.any { it.id == draft.id }) return
@@ -631,7 +714,10 @@ internal class FrontendState(
 
     suspend fun loadMessages(id: String) {
         try {
-            conversationLock.withLock { loadStoredMessages(id) }
+            conversationLock.withLock {
+                loadStoredMessages(id)
+                reconcileInputDelivery(id)
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -680,6 +766,7 @@ internal class FrontendState(
         val conversation = conversations.firstOrNull { it.id == id } ?: return@changeConversation
         confirmTurn(id, turnId)
         loadStoredMessages(id, recovery = conversation)
+        reconcileInputDelivery(id)
     }
 
     private fun TermuxTurnEvent.Failed.description(): String = when {
@@ -762,6 +849,9 @@ internal class FrontendState(
                 message.copy(generationStats = current)
             } else message
         }, favoriteMessageIds = favorites))
+        for (message in messages) {
+            if (pendingInputs[message.id]?.conversationId == id) pendingInputs.remove(message.id)
+        }
         loadedMessages[id] = true
     }
 
@@ -857,6 +947,7 @@ internal class FrontendState(
             backendErrors.remove(id)
             failedForegroundInputs.remove(id)
             unconfirmedTurns.remove(id)
+            pendingInputs.entries.removeAll { it.value.conversationId == id }
             Unit
         }.also { operation ->
             if (deletion != null) scope.launch {

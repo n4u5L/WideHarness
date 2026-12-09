@@ -484,21 +484,30 @@ class Backend:
         ))
         return {"thread_id": thread_id, "turn_id": turn_id, "state": "running", "replayed": False}
 
-    def turn_status(self, *, thread_id: str, turn_id: str) -> dict[str, Any]:
+    def turn_status(self, *, thread_id: str, turn_id: str, message_id: str | None = None) -> dict[str, Any]:
         self._require_open()
         record = self._store.turn(thread_id, turn_id)
-        if record is None:
+        if record is None and message_id is None:
             raise ValueError("unknown turn ID on this thread")
-        _, outcome = record
-        if outcome is None and thread_id not in self._running:
+        running = self._running.get(thread_id)
+        outcome = record[1] if record is not None else None
+        if running is None and (outcome is None or message_id is not None):
             self._recover_thread(thread_id)
-            _, outcome = self._store.turn(thread_id, turn_id)
-            if outcome is None:
-                return self._settlement_unknown(thread_id, turn_id)
-        state = "running" if outcome is None else {
-            "turn_completed": "succeeded", "turn_failed": "failed", "turn_cancelled": "interrupted",
-        }[outcome["event"]]
-        return {"thread_id": thread_id, "turn_id": turn_id, "state": state, **(outcome or {})}
+            if record is not None and outcome is None:
+                _, outcome = self._store.turn(thread_id, turn_id)
+        if outcome is None and (running is None or record is None):
+            status = self._settlement_unknown(thread_id, turn_id)
+        else:
+            state = "running" if outcome is None else {
+                "turn_completed": "succeeded", "turn_failed": "failed", "turn_cancelled": "interrupted",
+            }[outcome["event"]]
+            status = {"thread_id": thread_id, "turn_id": turn_id, "state": state, **(outcome or {})}
+        if message_id is not None:
+            delivery = self._store.input_delivery(thread_id, message_id)
+            if delivery is None:
+                delivery = "unknown" if running is not None and running.turn_id == turn_id else "missing"
+            status["input_delivery"] = delivery
+        return status
 
     async def steer_turn(self, *, thread_id: str, turn_id: str, text: str) -> None:
         if not await self.queue_turn_input(thread_id=thread_id, turn_id=turn_id, text=text):

@@ -16,7 +16,7 @@ from typing import Any, Never
 
 import httpx
 
-from ..model_client import RetryableSamplingError
+from ..model_client import RetryableSamplingError, SamplingUsage
 
 JsonObject = dict[str, Any]
 
@@ -101,7 +101,7 @@ class ModelAPIError(RuntimeError):
         validation_issues: tuple[tuple[str, str, str], ...] = (),
         kind: str = "invalid_response", request_id: str | None = None,
         body: JsonObject | None = None, outcome_unknown: bool = False, retryable_before_send: bool = False,
-        retry_after: float | None = None,
+        retry_after: float | None = None, usage: SamplingUsage | None = None,
     ):
         super().__init__(message)
         self.code = code
@@ -114,6 +114,7 @@ class ModelAPIError(RuntimeError):
         self.outcome_unknown = outcome_unknown or kind == "incomplete"
         self.retryable_before_send = retryable_before_send
         self.retry_after = retry_after
+        self.usage = usage
 
     @property
     def stream_interrupted(self) -> bool:

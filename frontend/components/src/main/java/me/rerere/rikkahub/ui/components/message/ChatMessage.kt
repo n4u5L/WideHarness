@@ -128,6 +128,7 @@ fun ChatMessage(
     speech: MessageSpeechActions? = null,
     contextWindowTokens: Int? = null,
     editedFiles: @Composable (List<UIMessagePart>) -> Unit = {},
+    deliveryStatus: (@Composable () -> Unit)? = null,
 ) {
     val message = node.messages[node.selectIndex]
     if (message.isContextCheckpoint) {
@@ -202,7 +203,7 @@ fun ChatMessage(
                 onOpenAttachment = onOpenAttachment,
                 transformText = transformText,
                 toolRenderers = toolRenderers,
-                onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
+                onUserMessageClick = if (message.role == MessageRole.USER && deliveryStatus == null) onEdit else null,
             )
 
             message.translation?.let { translation ->
@@ -221,7 +222,7 @@ fun ChatMessage(
 
         val motionScheme = MaterialTheme.motionScheme
         AnimatedVisibility(
-            visible = showActions,
+            visible = showActions && deliveryStatus == null,
             enter = slideInVertically(motionScheme.defaultSpatialSpec()) { it / 2 } +
                 fadeIn(motionScheme.defaultEffectsSpec()),
             exit = slideOutVertically(motionScheme.fastSpatialSpec()) { it / 2 } +
@@ -246,13 +247,14 @@ fun ChatMessage(
         }
 
         editedFiles(message.parts)
+        deliveryStatus?.invoke()
 
         ProvideTextStyle(textStyle) {
             ChatMessageNerdLine(message = message, contextWindowTokens = contextWindowTokens)
         }
 
     }
-    if (showActionsSheet) {
+    if (showActionsSheet && deliveryStatus == null) {
         ChatMessageActionsSheet(
             message = message,
             onEdit = onEdit,

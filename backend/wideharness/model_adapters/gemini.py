@@ -1,12 +1,16 @@
 """Gemini Developer API streamGenerateContent and lossless native Part replay."""
 
+import asyncio
 import re
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from hashlib import sha256
+from typing import Never
 from uuid import uuid4
 
-from ..model_client import AssistantMessage, AssistantTextDelta, Completed, OutputItemDone, SamplingEvent, SamplingRequest
+from ..model_client import (
+    AssistantMessage, AssistantTextDelta, Completed, OutputItemDone, SamplingEvent, SamplingRequest, SamplingUsage,
+)
 from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
@@ -15,6 +19,43 @@ from ._common import (
     user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
+
+
+_OUTPUT_LIMIT_TAIL_TIMEOUT = 5.0
+
+
+def _gemini_usage(usage: JsonObject) -> SamplingUsage | None:
+    output_tokens = usage.get("candidatesTokenCount")
+    thought_tokens = usage.get("thoughtsTokenCount", 0)
+    usage["outputTokenCount"] = (
+        output_tokens + thought_tokens
+        if type(output_tokens) is int and output_tokens >= 0 and type(thought_tokens) is int and thought_tokens >= 0
+        else None
+    )
+    return usage_counts(
+        usage, "promptTokenCount", "outputTokenCount", "totalTokenCount", cached=usage.get("cachedContentTokenCount"),
+    )
+
+
+async def _raise_output_limit(events: AsyncIterator[JsonObject | None], usage: JsonObject) -> Never:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _OUTPUT_LIMIT_TAIL_TIMEOUT
+    tail_error = None
+    try:
+        async with asyncio.timeout_at(deadline):
+            async for event in events:
+                if loop.time() >= deadline:
+                    raise TimeoutError("Gemini output-limit tail timed out")
+                if event is None:
+                    raise ModelAPIError("unexpected [DONE] sentinel in Gemini stream")
+                if event.get("error") is not None or event.get("type") == "error":
+                    raise api_error(event)
+                usage.update(as_object(event.get("usageMetadata") or {}, "Gemini usage"))
+    except (ModelAPIError, TimeoutError) as error:
+        tail_error = error
+    raise ModelAPIError(
+        "Gemini reached its output limit", kind="output_limit", code="max_output_tokens", usage=_gemini_usage(usage),
+    ) from tail_error
 
 
 class GeminiAdapter(ModelAdapter):
@@ -237,23 +278,15 @@ class GeminiAdapter(ModelAdapter):
                         yield item
                     pending.clear()
                     if reason == "MAX_TOKENS":
-                        raise ModelAPIError("Gemini reached its output limit", kind="output_limit", code="max_output_tokens")
+                        await _raise_output_limit(events, usage)
                     if not finished and timing.first_output_ns is not None:
                         timing.output()
                     finished = True
         if finished:
             for item in pending:
                 yield item
-            output_tokens = usage.get("candidatesTokenCount")
+            counts = _gemini_usage(usage)
             thought_tokens = usage.get("thoughtsTokenCount", 0)
-            usage["outputTokenCount"] = (
-                output_tokens + thought_tokens
-                if type(output_tokens) is int and output_tokens >= 0 and type(thought_tokens) is int and thought_tokens >= 0
-                else None
-            )
-            counts = usage_counts(
-                usage, "promptTokenCount", "outputTokenCount", "totalTokenCount", cached=usage.get("cachedContentTokenCount"),
-            )
             yield Completed(
                 end_turn=not has_calls,
                 usage=counts, first_text_ns=timing.first_text_delay(),

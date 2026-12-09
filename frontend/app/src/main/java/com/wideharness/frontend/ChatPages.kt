@@ -192,7 +192,10 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
     val workspace = state.workspaces.firstOrNull { it.id == conversation.workspaceId }
     val reasoningLevel = conversation.reasoningLevel ?: state.assistant.reasoningLevel
     val loading = state.isBackendTurnActive(conversation.id)
-    val queuedInputs = state.queuedInputCount(conversation.id)
+    val outgoing = state.outgoingUserMessages(conversation.id)
+    val outgoingById = outgoing.associateBy { it.message.id }
+    val confirmedIds = conversation.messages.mapTo(hashSetOf()) { it.id }
+    val messages = conversation.messages + outgoing.map { it.message }.filterNot { it.id in confirmedIds }
     val messagesLoaded = state.hasLoadedMessages(conversation.id)
     val backendError = state.backendErrors[conversation.id]
     val needsOutcomeCheck = state.hasUnconfirmedTurn(conversation.id)
@@ -258,11 +261,11 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
             if (scrolling || !canScrollForward) followBottom = !canScrollForward
         }
     }
-    LaunchedEffect(conversation.id, conversation.messages, state.display.enableAutoScroll, followBottom) {
+    LaunchedEffect(conversation.id, messages, state.display.enableAutoScroll, followBottom) {
         if (state.display.enableAutoScroll && followBottom && !list.isScrollInProgress &&
-            conversation.messages.isNotEmpty()
+            messages.isNotEmpty()
         ) {
-            list.requestScrollToItem(conversation.messages.size)
+            list.requestScrollToItem(messages.size)
         }
     }
     Box(Modifier.fillMaxSize()) {
@@ -344,14 +347,6 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                             }
                         }
                     }
-                    if (queuedInputs > 0) {
-                        Text(
-                            "$queuedInputs 条消息等待发送给模型",
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                     ChatInput(
                         state = input,
                         loading = loading,
@@ -382,7 +377,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                             TextButton(onClick = { state.retryMessages(conversation.id) }) { Text("重试读取对话") }
                         }
                     }
-                } else if (conversation.messages.isEmpty()) {
+                } else if (messages.isEmpty()) {
                     if (model == null) QuickStartHeroCard(
                         title = "配置聊天模型",
                         description = "选择模型供应商和默认聊天模型。",
@@ -395,8 +390,9 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                     }
                 } else {
                     LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(16.dp)) {
-                        itemsIndexed(conversation.messages, key = { _, message -> message.id }) { index, message ->
+                        itemsIndexed(messages, key = { _, message -> message.id }) { index, message ->
                             val lastMessage = index == conversation.messages.lastIndex
+                            val pending = outgoingById[message.id]?.takeUnless { message.id in confirmedIds }
                             ChatMessage(
                                 node = MessageNode(listOf(message)),
                                 modifier = Modifier.padding(top = if (index == 0) 0.dp else 18.dp),
@@ -429,6 +425,35 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                 isFavorite = message.id in conversation.favoriteMessageIds,
                                 onToggleFavorite = { state.toggleFavorite(conversation.id, message.id) },
                                 onOpenAttachment = { actionError = "无法打开此附件" },
+                                deliveryStatus = if (pending == null) null else {
+                                    {
+                                        when (pending.delivery) {
+                                            UserMessageDelivery.Unconfirmed -> TextButton(
+                                                onClick = { state.refreshInputDelivery(conversation.id, conversation) },
+                                            ) { Text("发送状态未确认 · 核对") }
+                                            UserMessageDelivery.Rejected -> TextButton(
+                                                onClick = { state.retryUserMessage(conversation, message.id) },
+                                                enabled = !state.isPreparingTurn(conversation.id),
+                                            ) { Text("未发送 · 重试") }
+                                            UserMessageDelivery.Submitting, UserMessageDelivery.Queued -> {
+                                                if (pending.appended) {
+                                                    Icon(
+                                                        HugeIcons.MessageAdd01,
+                                                        contentDescription = "追加消息待处理",
+                                                        modifier = Modifier.size(16.dp),
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                } else {
+                                                    Text(
+                                                        "发送中",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
                             )
                         }
                         item { Spacer(Modifier.height(1.dp)) }

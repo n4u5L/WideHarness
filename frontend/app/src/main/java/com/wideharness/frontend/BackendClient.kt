@@ -56,6 +56,8 @@ internal data class BackendModelConfig(
     val headers: Map<String, String> = emptyMap(),
 )
 
+internal class BackendRequestRejected(message: String) : IllegalStateException(message)
+
 internal class BackendClient(private val startWorker: (Boolean) -> Process, private val scope: CoroutineScope) {
     fun interface TurnInput {
         suspend fun queue(message: UIMessage): Boolean
@@ -126,7 +128,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
                 conversation.workspaceId?.let { put("workspace_id", it) }
                 put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
                 put("text", message.toText().trim())
-            }) { receipt ->
+            }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS, singleRow = true) { receipt ->
                 if (receipt.string("event") != null) {
                     settled = TermuxTurnEvent.decode(receipt.toString())
                 }
@@ -178,6 +180,15 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             if (row.string("event") != null) outcome = TermuxTurnEvent.decode(row.toString())
         }
         return outcome
+    }
+
+    suspend fun inputDelivery(threadId: String, turnId: String, messageId: String): String? {
+        var delivery: String? = null
+        conversationRequest("turn_status", threadId, fields = {
+            put("turn_id", turnId)
+            put("message_id", messageId)
+        }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS) { delivery = it.string("input_delivery") }
+        return delivery
     }
 
     suspend fun findMessages(query: String?): List<JsonObject> {
@@ -267,7 +278,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             put("turn_id", turnId)
             put("text", message.toText().trim())
             put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
-        }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS, onRow = {
+        }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS, singleRow = true, onRow = {
             queued = it.string("queued")?.toBooleanStrictOrNull()
         })
         return queued ?: throw IOException("追加输入是否受理尚未确认")
@@ -338,6 +349,7 @@ private class PipeWorker(private val process: Process) {
         requestId: String,
         command: JsonObject,
         replyIdleTimeoutMillis: Long? = null,
+        singleRow: Boolean = false,
         onRow: (JsonObject) -> Unit = {},
     ) {
         val payload = command.toString().toByteArray(Charsets.UTF_8)
@@ -362,7 +374,9 @@ private class PipeWorker(private val process: Process) {
                 withTimeoutOrNull(replyIdleTimeoutMillis) { batches.hasNext() }
                     ?: throw IllegalStateException("等待后端回复超时")
             }) {
-                (batches.next()["rows"] as JsonArray).forEach { onRow(it.jsonObject) }
+                val rows = batches.next()["rows"] as JsonArray
+                rows.forEach { onRow(it.jsonObject) }
+                if (singleRow && rows.isNotEmpty()) return
             }
         } catch (error: IOException) {
             close(error)
@@ -392,7 +406,7 @@ private class PipeWorker(private val process: Process) {
                     val reply = synchronized(lock) { replies[requestId] } ?: continue
                     val detail = message.string("error")
                     when {
-                        detail != null -> reply.close(IllegalStateException(detail))
+                        detail != null -> reply.close(BackendRequestRejected(detail))
                         "rows" in message -> reply.trySend(message)
                         else -> reply.close()
                     }

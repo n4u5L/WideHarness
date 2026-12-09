@@ -90,6 +90,7 @@ async def run_sampling_request(
     pending_input: asyncio.Event,
     max_stream_retries: int,
     settle_response: ResponseSettlement | None,
+    defer_for_pending_input: bool = False,
 ) -> SamplingRequestResult:
     client_session = step.client
     session.record_sampling_step(step.turn.sub_id, {
@@ -117,6 +118,8 @@ async def run_sampling_request(
     while True:
         if cancellation_token.is_set():
             raise asyncio.CancelledError
+        if defer_for_pending_input and pending_input.is_set():
+            return SamplingRequestResult(needs_follow_up=True, last_agent_message=None)
         request = await prepare_request(
             session, client_session, request_template, instructions=step.project_instructions,
             cancellation_token=cancellation_token, max_retries=max_stream_retries, rejected_limit=rejected_limit,
@@ -128,6 +131,7 @@ async def run_sampling_request(
                 interrupt=interrupt, pending_input=pending_input,
                 buffer_text=features.enabled(Feature.AFTER_COMPLETE_RESPONSE),
                 settle_response=settle_response,
+                defer_for_pending_input=defer_for_pending_input,
             )
         except (ModelAPIError, RetryableSamplingError) as error:
             if isinstance(error, ModelAPIError) and error.context_window_exceeded:
@@ -166,6 +170,7 @@ async def try_run_sampling_request(
     pending_input: asyncio.Event,
     buffer_text: bool,
     settle_response: ResponseSettlement | None,
+    defer_for_pending_input: bool = False,
 ) -> SamplingRequestResult:
     """Preserve confirmed text on disconnect and dispatch tools after completion."""
     in_flight: list[ToolWork] = []
@@ -177,6 +182,7 @@ async def try_run_sampling_request(
     has_text = False
     completed: Completed | None = None
     status = ResponseStatus.FAILED
+    failed_usage = None
     aborting = False
     accepted_calls: dict[tuple[bool, str], ToolCall] = {}
 
@@ -207,10 +213,9 @@ async def try_run_sampling_request(
         nonlocal has_items, has_text, final_answer
         has_items = True
         item = event.item
-        dispatch_tool = not (buffer_text and pending_input.is_set())
         session.record_conversation_items((item,))
         if isinstance(item, ToolCall):
-            in_flight.append(scheduler.start(item, dispatch=dispatch_tool))
+            in_flight.append(scheduler.start(item, dispatch=not pending_input.is_set()))
         elif isinstance(item, AssistantMessage) and (item.message_id is not None or item.text.strip()):
             message = item
             has_text |= bool(message.text.strip())
@@ -222,6 +227,8 @@ async def try_run_sampling_request(
 
     async def receive() -> None:
         nonlocal completed
+        if defer_for_pending_input and pending_input.is_set():
+            return
         async with aclosing(client_session.stream(request)) as stream:
             async for event in stream:
                 if cancellation_token.is_set():
@@ -266,6 +273,7 @@ async def try_run_sampling_request(
             status = ResponseStatus.DISCONNECTED
             raise
         except ModelAPIError as error:
+            failed_usage = error.usage
             if not cancellation_token.is_set() and (error.stream_interrupted or error.kind == "output_limit"):
                 if error.stream_interrupted:
                     status = ResponseStatus.DISCONNECTED
@@ -297,13 +305,13 @@ async def try_run_sampling_request(
             for message_id in sorted(drafts):
                 session.publish_assistant_text(AssistantTextReset(message_id))
         try:
-            if has_items or status is ResponseStatus.COMPLETED:
+            if has_items or status is ResponseStatus.COMPLETED or failed_usage is not None:
                 session.record_conversation_items((ModelResponseEnd(
                     model_selection=request.model_selection,
                     continuation_state=completed.continuation_state if completed is not None else None,
                     status=status,
                     end_turn=completed.end_turn if completed is not None else None,
-                    usage=completed.usage if completed is not None else None,
+                    usage=completed.usage if completed is not None else failed_usage,
                     first_text_ns=completed.first_text_ns if status is ResponseStatus.COMPLETED else None,
                     output_window_ns=completed.output_window_ns if status is ResponseStatus.COMPLETED else None,
                     has_text=has_text,
