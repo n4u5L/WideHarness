@@ -5,7 +5,7 @@ from __future__ import annotations
 from asyncio import Event
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -42,9 +42,10 @@ class ModelSelection:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgentControl:
-    """The session identity shared by a root thread and its descendants."""
+    """The identity and action gate shared by a root thread and its descendants."""
 
     session_id: str
+    action_gate: ActionGate = field(default_factory=ActionGate, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.session_id, str):
@@ -82,7 +83,7 @@ class Session:
     """One conversation thread owned by the backend event loop.
 
     Each thread has its own runtime state. The agent control supplies the
-    shared identity for the root thread and its descendants.
+    identity and action gate for the root thread and its descendants.
 
     A turn can hold an ordinary reference to the selected model. Selecting
     another model replaces that reference for future turns. The working
@@ -105,7 +106,6 @@ class Session:
         "_on_conversation_item",
         "_on_response_end",
         "_on_assistant_text",
-        "action_gate",
         "review_action",
     )
 
@@ -121,7 +121,6 @@ class Session:
         on_conversation_item: Callable[[ConversationItem, str], None] | None = None,
         on_response_end: Callable[[ConversationItem, str, int], None] | None = None,
         on_assistant_text: Callable[[AssistantTextUpdate, str], None] | None = None,
-        action_gate: ActionGate | None = None,
         review_action: ReviewAction | None = None,
     ) -> None:
         if not isinstance(thread_id, str):
@@ -150,7 +149,6 @@ class Session:
         self._on_conversation_item = on_conversation_item
         self._on_response_end = on_response_end
         self._on_assistant_text = on_assistant_text
-        self.action_gate = action_gate if action_gate is not None else ActionGate()
         self.review_action = review_action
         self.select_model(selected_model)
 
@@ -161,6 +159,10 @@ class Session:
     @property
     def agent_control(self) -> AgentControl:
         return self._agent_control
+
+    @property
+    def action_gate(self) -> ActionGate:
+        return self._agent_control.action_gate
 
     @property
     def session_id(self) -> str:
@@ -223,7 +225,11 @@ class Session:
             raise TypeError("expected a tool policy")
         self._require_active_turn(sub_id).tool_policy = policy
 
-    def steer_turn(self, sub_id: str, message: UserMessage) -> bool:
+    def accepts_turn_input(self, sub_id: str) -> bool:
+        turn = self._active_turn
+        return turn is not None and turn.context.sub_id == sub_id
+
+    def steer_turn(self, sub_id: str, message: UserMessage, *, follow_up: tuple[str, str] | None = None) -> bool:
         """Queue user input for the active turn even during tool execution."""
         from .model_client import UserMessage
 
@@ -236,7 +242,7 @@ class Session:
             message = replace(message, message_id=uuid4().hex)
         if message.message_id == turn.assistant_id:
             raise ValueError("message ID belongs to the active assistant message")
-        if self._store.queue_input(self.thread_id, sub_id, message):
+        if self._store.queue_input(self.thread_id, sub_id, message, follow_up=follow_up):
             turn.queue_input(message)
         return True
 
@@ -257,7 +263,9 @@ class Session:
             yield active_turn
         finally:
             try:
-                self.deliver_pending_input(active_turn)
+                if active_turn.pending_input():
+                    discarded = self._store.discard_unapplied_follow_ups(self.thread_id, turn.sub_id)
+                    self.deliver_pending_input(active_turn, discarded=discarded)
             finally:
                 self._active_turn = None
 
@@ -304,12 +312,14 @@ class Session:
         if self._on_assistant_text is not None and turn is not None:
             self._on_assistant_text(update, turn.assistant_id)
 
-    def deliver_pending_input(self, turn: ActiveTurn) -> None:
+    def deliver_pending_input(self, turn: ActiveTurn, *, discarded: set[str] | None = None) -> None:
         pending = turn.pending_input()
+        if discarded:
+            pending = tuple(message for message in pending if message.message_id not in discarded)
         if pending:
             self.record_conversation_items(pending)
-            turn.clear_pending_input()
             turn.assistant_id = uuid4().hex
+        turn.clear_pending_input()
 
     def record_conversation_items(self, items: Iterable[ConversationItem], *, publish: bool = True) -> None:
         items = tuple(items)

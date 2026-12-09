@@ -63,9 +63,7 @@ internal data class BackendModelConfig(
 internal class BackendRequestRejected(message: String) : IllegalStateException(message)
 
 internal class BackendClient(private val startWorker: (Boolean) -> Process, private val scope: CoroutineScope) {
-    fun interface TurnInput {
-        suspend fun queue(message: UIMessage): Boolean
-    }
+    data class TurnReceipt(val turnId: String, val state: String)
     private val connectLock = Mutex()
     private val lifecycleLock = Any()
     private var worker: PipeWorker? = null
@@ -103,16 +101,18 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         conversation: Conversation,
         turnId: String,
         message: UIMessage,
-        onSubmitted: (TurnInput) -> Unit,
+        onSubmitted: (TurnReceipt) -> Unit,
         onEvent: (TermuxTurnEvent) -> Unit,
     ): Boolean {
         val connection = connect()
-        val events = connection.subscribe(turnId)
+        val events = connection.subscribe(conversation.id, turnId)
         try {
             var settled: TermuxTurnEvent? = null
-            connection.request(turnId, buildJsonObject {
-                put("id", turnId)
-                put("operation", "submit_turn")
+            var receipt: TurnReceipt? = null
+            val requestId = Uuid.random().toString()
+            connection.request(requestId, buildJsonObject {
+                put("id", requestId)
+                put("operation", "submit_input")
                 put("thread_id", conversation.id)
                 put("turn_id", turnId)
                 put("connection_id", config.connectionId)
@@ -134,19 +134,21 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
                 conversation.workspaceId?.let { put("workspace_id", it) }
                 put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
                 put("text", message.toText().trim())
-            }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS, singleRow = true) { receipt ->
-                if (receipt.string("event") != null) {
-                    settled = TermuxTurnEvent.decode(receipt.toString())
+            }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS, singleRow = true) { row ->
+                receipt = TurnReceipt(requireNotNull(row.string("turn_id")), requireNotNull(row.string("state")))
+                if (row.string("event") != null) {
+                    settled = TermuxTurnEvent.decode(row.toString())
                 }
             }
-            onSubmitted { input -> queueTurnInput(connection, conversation.id, turnId, input) }
+            val accepted = receipt ?: throw IOException("轮次是否受理尚未确认")
+            onSubmitted(accepted)
+            if (accepted.turnId != turnId) return false
             settled?.let { terminal ->
                 onEvent(terminal)
                 return true
             }
             var terminalSeen = false
             for (event in events) {
-                if (event.threadId != conversation.id) continue
                 if (event is TermuxTurnEvent.CleanupFinished) return !terminalSeen
                 onEvent(event)
                 when (event) {
@@ -157,7 +159,7 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
             }
             return true
         } finally {
-            connection.unsubscribe(turnId)
+            connection.unsubscribe(conversation.id, turnId)
         }
     }
 
@@ -263,33 +265,8 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         }, replyIdleTimeoutMillis = replyIdleTimeoutMillis, onRow = onRow)
     }
 
-    suspend fun cancelTurn(threadId: String, turnId: String) {
-        val connection = synchronized(lifecycleLock) { worker } ?: return
-        if (!connection.hasTurn(turnId)) return
-        val requestId = Uuid.random().toString()
-        connection.request(requestId, buildJsonObject {
-            put("id", requestId)
-            put("operation", "cancel_turn")
-            put("thread_id", threadId)
-            put("turn_id", turnId)
-        })
-    }
-
-    private suspend fun queueTurnInput(connection: PipeWorker, threadId: String, turnId: String, message: UIMessage): Boolean {
-        val requestId = Uuid.random().toString()
-        var queued: Boolean? = null
-        connection.request(requestId, buildJsonObject {
-            put("id", requestId)
-            put("operation", "queue_turn_input")
-            put("thread_id", threadId)
-            put("turn_id", turnId)
-            put("text", message.toText().trim())
-            put("message", Json.encodeToJsonElement(UIMessage.serializer(), message))
-        }, replyIdleTimeoutMillis = TURN_INPUT_REPLY_TIMEOUT_MS, singleRow = true, onRow = {
-            queued = it.string("queued")?.toBooleanStrictOrNull()
-        })
-        return queued ?: throw IOException("追加输入是否受理尚未确认")
-    }
+    suspend fun cancelTurn(threadId: String, turnId: String) =
+        conversationRequest("cancel_turn", threadId, fields = { put("turn_id", turnId) })
 
     fun close() {
         val connection = synchronized(lifecycleLock) {
@@ -329,27 +306,27 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
 }
 
 private class PipeWorker(private val process: Process) {
+    private data class TurnKey(val threadId: String, val turnId: String)
+
     private val input = DataInputStream(process.inputStream)
     private val output = DataOutputStream(process.outputStream)
     private val lock = Any()
     private val writeLock = Any()
     private val ready = CompletableDeferred<Unit>()
     private val replies = mutableMapOf<String, Channel<JsonObject>>()
-    private val turns = mutableMapOf<String, Channel<TermuxTurnEvent>>()
+    private val turns = mutableMapOf<TurnKey, Channel<TermuxTurnEvent>>()
     private var failure: Throwable? = null
     val isClosed: Boolean get() = synchronized(lock) { failure != null }
 
     suspend fun awaitReady() = ready.await()
 
-    fun subscribe(turnId: String): Channel<TermuxTurnEvent> = synchronized(lock) {
+    fun subscribe(threadId: String, turnId: String): Channel<TermuxTurnEvent> = synchronized(lock) {
         failure?.let { throw it }
-        Channel<TermuxTurnEvent>(Channel.UNLIMITED).also { turns[turnId] = it }
+        Channel<TermuxTurnEvent>(Channel.UNLIMITED).also { turns[TurnKey(threadId, turnId)] = it }
     }
 
-    fun hasTurn(turnId: String): Boolean = synchronized(lock) { turnId in turns }
-
-    fun unsubscribe(turnId: String) {
-        synchronized(lock) { turns.remove(turnId) }?.cancel()
+    fun unsubscribe(threadId: String, turnId: String) {
+        synchronized(lock) { turns.remove(TurnKey(threadId, turnId)) }?.cancel()
     }
 
     suspend fun request(
@@ -418,8 +395,10 @@ private class PipeWorker(private val process: Process) {
                         else -> reply.close()
                     }
                 } else {
-                    val event = TermuxTurnEvent.decode(payload)
-                    synchronized(lock) { turns[event.turnId] }?.trySend(event)
+                    val threadId = message.string("thread_id") ?: continue
+                    val turnId = message.string("turn_id") ?: continue
+                    val subscriber = synchronized(lock) { turns[TurnKey(threadId, turnId)] } ?: continue
+                    subscriber.trySend(TermuxTurnEvent.decode(payload))
                 }
             }
         } catch (error: EOFException) {

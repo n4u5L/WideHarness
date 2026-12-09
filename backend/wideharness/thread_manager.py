@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator
 from pathlib import PurePath
 from typing import TYPE_CHECKING
 
-from .action_admission import ActionGate, ReviewAction
+from .action_admission import ReviewAction
 from .session import AgentControl, ModelSelection, Session
 from .tool_policy import ToolPolicy
 
@@ -20,7 +20,6 @@ class ThreadManager:
 
     def __init__(self, store: ThreadStore, review_action: ReviewAction | None = None) -> None:
         self._store = store
-        self._action_gate = ActionGate()
         self._review_action = review_action
         self._threads: dict[str, Session] = {}
 
@@ -55,7 +54,6 @@ class ThreadManager:
             on_conversation_item=on_conversation_item,
             on_response_end=on_response_end,
             on_assistant_text=on_assistant_text,
-            action_gate=self._action_gate,
             review_action=self._review_action,
         )
         if thread.thread_id in self._threads:

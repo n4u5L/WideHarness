@@ -27,7 +27,7 @@ ReviewAction = Callable[[ActionReview], Awaitable[bool]]
 
 
 class ActionGate:
-    """Fence tools sharing this backend's resources after an interrupted action."""
+    """Coordinate tool admission and fence unsettled actions within a session."""
 
     MAX_PARALLEL_ACTIONS = 4
 
@@ -41,7 +41,7 @@ class ActionGate:
             raise asyncio.CancelledError
         if self._unsettled or any(token.is_set() for token, _, _ in self._actions.values()):
             raise RespondToModel(
-                "an earlier external action may still be running in this backend",
+                "an earlier external action may still be running in this session",
                 ToolFailureKind.ACTION_CONFLICT,
             )
 

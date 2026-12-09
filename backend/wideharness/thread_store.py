@@ -63,6 +63,21 @@ CREATE TABLE IF NOT EXISTS pending_inputs (
     FOREIGN KEY (thread_id, turn_id) REFERENCES turns(thread_id, id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS turn_pending_inputs ON pending_inputs(thread_id, turn_id, seq);
+CREATE TABLE IF NOT EXISTS follow_up_inputs (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    target_turn_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT,
+    text TEXT,
+    display TEXT,
+    PRIMARY KEY (thread_id, id),
+    UNIQUE (thread_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS active_follow_up_inputs ON follow_up_inputs(thread_id, target_turn_id)
+    WHERE state = 'appended';
 CREATE TABLE IF NOT EXISTS sampling_steps (
     seq INTEGER PRIMARY KEY,
     thread_id TEXT NOT NULL,
@@ -307,6 +322,7 @@ class ThreadStore:
         self, thread_id: str, turn_id: str, *, context: dict[str, Any], user_input: UserMessage,
         display: dict[str, Any] | None = None, title: str = "", reasoning_level: str | None = None,
         workspace_id: str | None = None, chat_model_selection: dict[str, str] | None = None,
+        follow_up: bool = False,
     ) -> None:
         with self._db:
             self._ensure_thread(thread_id, workspace_id)
@@ -317,6 +333,8 @@ class ThreadStore:
                 (thread_id, turn_id, user_input.message_id, thread_id, turn_id, user_input.message_id),
             ).fetchone() is not None:
                 raise ValueError("turn or user message ID already identifies a message")
+            if not follow_up:
+                self._require_unreserved_input(thread_id, turn_id, user_input.message_id)
             self._db.execute(
                 """UPDATE threads SET title = CASE WHEN title = '' THEN ? ELSE title END,
                    reasoning_level = coalesce(?, reasoning_level), model_selection = coalesce(model_selection, ?),
@@ -331,6 +349,11 @@ class ThreadStore:
                 (thread_id, turn_id, _json(context), _timestamp()),
             )
             self._insert_user_message(thread_id, turn_id, user_input, _json(display) if display is not None else None)
+            if follow_up:
+                self._db.execute(
+                    "UPDATE follow_up_inputs SET state = 'started', text = NULL, display = NULL WHERE thread_id = ? AND id = ?",
+                    (thread_id, turn_id),
+                )
 
     def _insert_user_message(
         self, thread_id: str, turn_id: str, message: UserMessage, display: str | None,
@@ -342,23 +365,85 @@ class ThreadStore:
         )
         self._insert_item(thread_id, row.lastrowid, message)
 
-    def queue_input(self, thread_id: str, turn_id: str, message: UserMessage) -> bool:
+    def follow_up(self, thread_id: str, submission_id: str, message_id: str | None = None) -> sqlite3.Row | None:
+        return self._db.execute(
+            "SELECT * FROM follow_up_inputs WHERE thread_id = ? AND (id = ? OR message_id = ?)",
+            (thread_id, submission_id, message_id),
+        ).fetchone()
+
+    def _require_unreserved_input(self, thread_id: str, turn_id: str | None, message_id: str | None) -> None:
+        if self._db.execute(
+            "SELECT 1 FROM follow_up_inputs WHERE thread_id = ? AND (id IN (?, ?) OR message_id IN (?, ?))",
+            (thread_id, turn_id, message_id, turn_id, message_id),
+        ).fetchone() is not None:
+            raise ValueError("turn or message ID already identifies a follow-up")
+
+    def queue_follow_up(self, thread_id: str, submission_id: str, message: UserMessage, fingerprint: str) -> None:
+        message_id = message.message_id
+        with self._db:
+            self._require_unreserved_input(thread_id, submission_id, message_id)
+            self._require_new_follow_up_input(thread_id, submission_id, message_id)
+            self._record_follow_up(thread_id, submission_id, message, fingerprint, submission_id, "queued")
+
+    def _require_new_follow_up_input(self, thread_id: str, submission_id: str, message_id: str | None) -> None:
+        if self._db.execute(
+            """SELECT 1 FROM messages WHERE thread_id = ? AND id IN (?, ?)
+               UNION ALL SELECT 1 FROM pending_inputs WHERE thread_id = ? AND message_id IN (?, ?)
+               UNION ALL SELECT 1 FROM turns WHERE thread_id = ? AND id IN (?, ?)""",
+            (thread_id, submission_id, message_id, thread_id, submission_id, message_id,
+             thread_id, submission_id, message_id),
+        ).fetchone() is not None:
+            raise ValueError("turn or user message ID already identifies work")
+
+    def _record_follow_up(
+        self, thread_id: str, submission_id: str, message: UserMessage, fingerprint: str,
+        target_turn_id: str, state: str,
+    ) -> None:
+        self._db.execute(
+            """INSERT INTO follow_up_inputs (thread_id, id, message_id, fingerprint, target_turn_id, state, text, display)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (thread_id, submission_id, message.message_id, fingerprint, target_turn_id, state,
+             message.text, _json(message.display) if message.display is not None else None),
+        )
+
+    def finish_queued_input(self, thread_id: str, submission_id: str, *, state: str, reason: str) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE follow_up_inputs SET state = ?, reason = ? WHERE thread_id = ? AND id = ? AND state = 'queued'",
+                (state, reason, thread_id, submission_id),
+            )
+
+    def interrupt_queued_follow_ups(self, *, reason: str = "worker_exit") -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE follow_up_inputs SET state = 'failed', reason = ? WHERE state = 'queued'", (reason,),
+            )
+
+    def queue_input(self, thread_id: str, turn_id: str, message: UserMessage, *,
+                    follow_up: tuple[str, str] | None = None) -> bool:
         display = _json(message.display) if message.display is not None else None
         with self._db:
-            existing = self._db.execute(
-                """SELECT role, turn_id, search_text, display FROM messages WHERE thread_id = ? AND id = ?
-                   UNION ALL SELECT 'user', turn_id, text, display FROM pending_inputs
-                   WHERE thread_id = ? AND message_id = ?""",
-                (thread_id, message.message_id, thread_id, message.message_id),
-            ).fetchall()
-            if existing:
-                if any(
-                    (role, owner, text) != ("user", turn_id, message.text)
-                    or (saved != display and (json.loads(saved) if saved is not None else None) != message.display)
-                    for role, owner, text, saved in existing
-                ):
-                    raise ValueError("message ID was reused with different input")
-                return False
+            if follow_up is not None:
+                submission_id, fingerprint = follow_up
+                self._require_unreserved_input(thread_id, submission_id, message.message_id)
+                self._require_new_follow_up_input(thread_id, submission_id, message.message_id)
+                self._record_follow_up(thread_id, submission_id, message, fingerprint, turn_id, "appended")
+            else:
+                existing = self._db.execute(
+                    """SELECT role, turn_id, search_text, display FROM messages WHERE thread_id = ? AND id = ?
+                       UNION ALL SELECT 'user', turn_id, text, display FROM pending_inputs
+                       WHERE thread_id = ? AND message_id = ?""",
+                    (thread_id, message.message_id, thread_id, message.message_id),
+                ).fetchall()
+                if existing:
+                    if any(
+                        (role, owner, text) != ("user", turn_id, message.text)
+                        or (saved != display and (json.loads(saved) if saved is not None else None) != message.display)
+                        for role, owner, text, saved in existing
+                    ):
+                        raise ValueError("message ID was reused with different input")
+                    return False
+                self._require_unreserved_input(thread_id, None, message.message_id)
             self._db.execute(
                 """INSERT INTO pending_inputs (thread_id, turn_id, message_id, text, display)
                    VALUES (?, ?, ?, ?, ?)""",
@@ -381,6 +466,11 @@ class ThreadStore:
                         ).fetchone()
                         if pending is not None:
                             self._insert_user_message(thread_id, turn_id, item, pending[0])
+                            self._db.execute(
+                                """UPDATE follow_up_inputs SET state = 'applied', text = NULL, display = NULL
+                                   WHERE thread_id = ? AND message_id = ? AND state = 'appended'""",
+                                (thread_id, item.message_id),
+                            )
                     else:
                         self._insert_user_message(thread_id, turn_id, item, None)
                     continue
@@ -410,12 +500,20 @@ class ThreadStore:
             json.loads(row["outcome"]) if row["outcome"] is not None else None
         )
 
+    def turn_input_message(self, thread_id: str, turn_id: str) -> str | None:
+        row = self._db.execute(
+            "SELECT json_extract(context, '$.input_message_id') FROM turns WHERE thread_id = ? AND id = ?",
+            (thread_id, turn_id),
+        ).fetchone()
+        return row[0] if row is not None else None
+
     def input_delivery(self, thread_id: str, message_id: str) -> str | None:
         row = self._db.execute(
             """SELECT 'queued' FROM pending_inputs WHERE thread_id = ? AND message_id = ?
                UNION ALL SELECT 'committed' FROM messages WHERE thread_id = ? AND id = ? AND role = 'user'
+               UNION ALL SELECT state FROM follow_up_inputs WHERE thread_id = ? AND message_id = ?
                LIMIT 1""",
-            (thread_id, message_id, thread_id, message_id),
+            (thread_id, message_id, thread_id, message_id, thread_id, message_id),
         ).fetchone()
         return row[0] if row is not None else None
 
@@ -448,6 +546,7 @@ class ThreadStore:
             return self._recover_pending_inputs(thread_id)
 
     def _recover_pending_inputs(self, thread_id: str) -> list[str]:
+        self._discard_unapplied_follow_ups(thread_id)
         conflicts = []
         for seq, turn_id, message_id, text, display, existing in self._db.execute(
             """SELECT pending.seq, pending.turn_id, pending.message_id, pending.text, pending.display, messages.seq
@@ -462,6 +561,28 @@ class ThreadStore:
             self._insert_user_message(thread_id, turn_id, message, display)
             self._db.execute("DELETE FROM pending_inputs WHERE seq = ?", (seq,))
         return conflicts
+
+    def discard_unapplied_follow_ups(self, thread_id: str, turn_id: str) -> set[str]:
+        with self._db:
+            return self._discard_unapplied_follow_ups(thread_id, turn_id)
+
+    def _discard_unapplied_follow_ups(self, thread_id: str, turn_id: str | None = None) -> set[str]:
+        where = "thread_id = ? AND state = 'appended'"
+        args = (thread_id,)
+        if turn_id is not None:
+            where += " AND target_turn_id = ?"
+            args += (turn_id,)
+        discarded = self._db.execute(
+            f"""UPDATE follow_up_inputs SET state = 'not_applied' WHERE {where} AND EXISTS (
+                SELECT 1 FROM pending_inputs AS pending WHERE pending.thread_id = follow_up_inputs.thread_id
+                AND pending.message_id = follow_up_inputs.message_id
+            ) RETURNING message_id""", args,
+        ).fetchall()
+        self._db.executemany(
+            "DELETE FROM pending_inputs WHERE thread_id = ? AND message_id = ?",
+            ((thread_id, row[0]) for row in discarded),
+        )
+        return {row[0] for row in discarded}
 
     def _close_unfinished_turns(self, thread_id: str, reason: str) -> None:
         turns = self._db.execute(

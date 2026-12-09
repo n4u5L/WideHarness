@@ -9,6 +9,7 @@ import json
 import logging
 import sqlite3
 import traceback
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -103,7 +104,10 @@ class _EventReader:
         if self._sink is None:
             self._queue.put_nowait(item)
         else:
-            self._sink(item)
+            try:
+                self._sink(item)
+            except Exception:
+                _LOG.exception("Backend event sink failed")
 
     def _finish(self) -> None:
         self._finished = True
@@ -113,6 +117,7 @@ class _EventReader:
 @dataclass(slots=True, kw_only=True)
 class _RunningTurn:
     turn_id: str
+    selection: ModelSelection
     admitted: asyncio.Future[bool]
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] = field(init=False)
@@ -173,6 +178,18 @@ class _TurnInput:
         return hashlib.sha256(data.encode("ascii")).hexdigest()
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _TurnSubmission:
+    turn_id: str
+    selection: ModelSelection
+    client: ModelAdapter
+    input: _TurnInput
+    message: UserMessage
+    fingerprint: str
+    chat_model: ModelSelection | None
+    model_display_name: str | None
+
+
 class TurnSubmissionError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -202,12 +219,14 @@ class Backend:
         self._events = _EventReader(self._require_owner, event_sink)
         self._report_turn_cleanup = report_turn_cleanup
         self._clients: dict[str, ModelAdapter] = {}
+        self._submitted_clients: dict[str, ModelAdapter] = {}
         self._model_http_client = DefaultModelHttpClient()
         self._database_lock = database_lock
         try:
             self._store = ThreadStore(database_path, image_directory=image_directory)
             try:
                 self._replay_secret = self._store.native_replay_secret()
+                self._store.interrupt_queued_follow_ups()
                 self._threads = ThreadManager(self._store, self._review_tool if approval_available else None)
             except BaseException:
                 self._store.close()
@@ -217,6 +236,7 @@ class Backend:
             raise
         self._approvals: dict[str, tuple[ActionReview, asyncio.Future[bool]]] = {}
         self._running: dict[str, _RunningTurn] = {}
+        self._follow_ups: dict[str, deque[_TurnSubmission]] = {}
         self._pending_settlements: dict[str, tuple[str, dict[str, Any]]] = {}
         self._deleting: dict[str, asyncio.Task[None]] = {}
         self._closing: asyncio.Task[None] | None = None
@@ -226,6 +246,9 @@ class Backend:
             "select_model": self.select_model,
             "start_turn": self.start_turn,
             "submit_turn": self.submit_turn,
+            "submit_input": self.submit_input,
+            "submit_follow_up": self.submit_follow_up,
+            "list_active_turns": self.list_active_turns,
             "turn_status": self.turn_status,
             "steer_turn": self.steer_turn,
             "queue_turn_input": self.queue_turn_input,
@@ -237,6 +260,15 @@ class Backend:
             "list_workspaces": self.list_workspaces,
             "read_conversation": self.read_conversation,
             "find_messages": self.find_messages,
+            "save_workspace": self.save_workspace,
+            "delete_workspace": self.delete_workspace,
+            "move_conversation": self.move_conversation,
+            "save_message": self.save_message,
+            "update_conversation": self.update_conversation,
+            "set_favorite": self.set_favorite,
+            "delete_message": self.delete_message,
+            "delete_conversation": self.delete_conversation,
+            "fork_conversation": self.fork_conversation,
             "close": self.close,
         }
 
@@ -268,15 +300,20 @@ class Backend:
         return await asyncio.wrap_future(reply)
 
     async def _dispatch(self, operation: str, params: dict[str, Any]) -> Any:
-        handler = self._operations.get(operation)
-        if handler is None:
-            raise ValueError("unknown backend operation")
-        result = handler(**params)
+        result = self.call(operation, **params)
         if inspect.isawaitable(result):
             return await result
         if isinstance(result, Iterator):
             return list(result)
         return result
+
+    def call(self, operation: str, /, **params: Any) -> Any:
+        """Dispatch on the owner loop, returning row iterators without collecting them."""
+        self._require_owner()
+        handler = self._operations.get(operation)
+        if handler is None:
+            raise ValueError("unknown backend operation")
+        return handler(**params)
 
     def configure_connection(
         self, *, connection_id: str, protocol: ModelProtocol | str, api_key: str | None = None,
@@ -362,7 +399,8 @@ class Backend:
 
     def select_model(self, *, thread_id: str, connection_id: str, model_id: str) -> None:
         self._require_open()
-        self._thread(thread_id).select_model(self._selection(connection_id, model_id))
+        self._submission_client(thread_id, connection_id)
+        self._thread(thread_id).select_model(ModelSelection(connection_id=connection_id, model_id=model_id))
 
     def start_turn(
         self, *, thread_id: str, turn_id: str, **options: Any,
@@ -377,33 +415,56 @@ class Backend:
         if selection is None:
             raise ValueError("select a model before starting a turn")
         return self._start_turn(
-            session, selection, self._clients[selection.connection_id], turn_id, submission, fingerprint,
+            session, selection, self._submission_client(thread_id, selection.connection_id),
+            turn_id, submission, fingerprint, self._user_input(submission, turn_id),
         )
 
     def submit_turn(
-        self, *, thread_id: str, turn_id: str, connection_id: str, protocol: ModelProtocol | str,
-        model_id: str, api_key: str | None = None, base_url: str | None = None,
-        headers: dict[str, str] | None = None, model_display_name: str | None = None,
-        chat_model_selection: dict[str, str] | None = None, **options: Any,
+        self, *, thread_id: str, turn_id: str, **options: Any,
     ) -> dict[str, Any]:
         """Submit a turn with an explicit connection without changing an active turn."""
         self._require_open()
+        self._validate_submission(thread_id, turn_id)
+        submission = self._prepare_submission(thread_id=thread_id, turn_id=turn_id, **options)
+        if (receipt := self._check_submission(thread_id, turn_id, submission.fingerprint)) is not None:
+            return receipt
+        return self._start_submission(thread_id, submission)
+
+    def _prepare_submission(
+        self, *, thread_id: str, turn_id: str, connection_id: str, model_id: str,
+        protocol: ModelProtocol | str | None = None,
+        api_key: str | None = None, base_url: str | None = None,
+        headers: dict[str, str] | None = None, model_display_name: str | None = None,
+        chat_model_selection: dict[str, str] | None = None, **options: Any,
+    ) -> _TurnSubmission:
         submission = _TurnInput(**options)
         selection = ModelSelection(connection_id=connection_id, model_id=model_id)
         chat_model = ModelSelection(**chat_model_selection) if chat_model_selection is not None else None
         if model_display_name is not None and not isinstance(model_display_name, str):
             raise TypeError("model_display_name must be a string")
-        protocol = ModelProtocol(protocol)
-        client = create_model_client(
-            protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
-            default_http_client=self._model_http_client, replay_secret=self._replay_secret, headers=headers,
+        if protocol is None:
+            if any(value is not None for value in (api_key, base_url, headers)):
+                raise ValueError("inline connection settings require a protocol")
+            client = self._submission_client(thread_id, connection_id)
+        else:
+            client = create_model_client(
+                protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
+                default_http_client=self._model_http_client, replay_secret=self._replay_secret, headers=headers,
+            )
+            previous = self._submitted_clients.get(thread_id)
+            if previous is not None and previous.connection_id == connection_id and previous.same_configuration(client):
+                client = previous
+        return _TurnSubmission(
+            turn_id=turn_id, selection=selection, client=client, input=submission,
+            message=self._user_input(submission, turn_id),
+            fingerprint=submission.fingerprint((model_id, client.replay_origin)),
+            chat_model=chat_model, model_display_name=model_display_name,
         )
-        fingerprint = submission.fingerprint((model_id, client.replay_origin))
-        if (receipt := self._check_submission(thread_id, turn_id, fingerprint)) is not None:
-            return receipt
-        previous = self._clients.get(connection_id)
-        if isinstance(previous, ModelAdapter) and previous.same_configuration(client):
-            client = previous
+
+    def _start_submission(
+        self, thread_id: str, submission: _TurnSubmission, *, from_queue: bool = False,
+    ) -> dict[str, Any]:
+        selection = submission.selection
         created = False
         try:
             session = self._threads.get_thread(thread_id)
@@ -412,44 +473,42 @@ class Backend:
             created = True
         try:
             receipt = self._start_turn(
-                session, selection, client, turn_id, submission, fingerprint,
-                chat_model=chat_model, model_display_name=model_display_name,
+                session, selection, submission.client, submission.turn_id, submission.input, submission.fingerprint,
+                submission.message,
+                chat_model=submission.chat_model, model_display_name=submission.model_display_name,
+                from_queue=from_queue,
             )
         except BaseException:
             if created:
                 self._threads.remove_thread(thread_id)
             raise
-        self._clients[connection_id] = client
+        self._submitted_clients[thread_id] = submission.client
         session.select_model(selection)
         return receipt
 
     def _check_submission(self, thread_id: str, turn_id: str, fingerprint: str) -> dict[str, Any] | None:
-        for name, value in (("thread_id", thread_id), ("turn_id", turn_id)):
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{name} must be a nonempty string")
-        if thread_id in self._deleting:
-            raise ValueError("thread removal is in progress")
+        self._validate_submission(thread_id, turn_id)
         previous = self._store.turn(thread_id, turn_id)
         if previous is not None:
             if previous[0] != fingerprint:
                 raise TurnSubmissionError("submission_conflict", "turn ID was already used for another submission")
             return {**self.turn_status(thread_id=thread_id, turn_id=turn_id), "replayed": True}
-        if thread_id in self._running:
+        if thread_id in self._running or thread_id in self._follow_ups:
             raise TurnSubmissionError("thread_busy", "thread already has an active turn")
+        if self._store.follow_up(thread_id, turn_id) is not None:
+            raise TurnSubmissionError("submission_conflict", "turn ID was already used for a follow-up")
         if not self._retry_settlement(thread_id):
             raise TurnSubmissionError("conversation_storage", "上一轮的数据库结算尚未确认")
         return None
 
     def _start_turn(
         self, session: Session, selection: ModelSelection, client: ModelAdapter,
-        turn_id: str, submission: _TurnInput, fingerprint: str, *,
-        chat_model: ModelSelection | None = None, model_display_name: str | None = None,
+        turn_id: str, submission: _TurnInput, fingerprint: str, user_input: UserMessage, *,
+        chat_model: ModelSelection | None = None, model_display_name: str | None = None, from_queue: bool = False,
     ) -> dict[str, Any]:
         thread_id = session.thread_id
         if not session.working_directory.is_dir():
             raise TurnSubmissionError("directory_unavailable", "cwd must be an existing absolute directory")
-        if not isinstance(submission.text, str):
-            raise ValueError("text must be a string")
         input_modalities = submission.input_modalities
         reasoning_level = submission.reasoning_level
         model = submission.model_info(selection.model_id, client.protocol)
@@ -460,23 +519,15 @@ class Backend:
             reasoning_level=ReasoningLevel(reasoning_level) if reasoning_level is not None else None,
         )
         loop = asyncio.get_running_loop()
-        display = submission.display
-        if display is not None and not isinstance(display, dict):
-            raise TypeError("message must be an object")
-        message_id = display.get("id") if display is not None else uuid4().hex
-        if not isinstance(message_id, str) or not message_id or message_id == turn_id:
-            raise ValueError("invalid user message ID")
-        if display is not None and display.get("role") != "user":
-            raise ValueError("the submitted message must have the user role")
-        user_input = self._store.user_message(submission.text, message_id, display)
         accepts_images = InputModality.IMAGE in (model.input_modalities or ())
         if user_input.image_paths and not accepts_images:
             raise ValueError("当前模型不支持图片")
         self._store.begin_turn(
-            thread_id, turn_id, user_input=user_input, display=display, title=submission.title,
-            chat_model_selection=asdict(chat_model) if chat_model is not None else None,
+            thread_id, turn_id, user_input=user_input, display=user_input.display, title=submission.title,
+            chat_model_selection=asdict(chat_model or selection),
             reasoning_level=submission.chat_reasoning_level, workspace_id=submission.workspace_id, context={
                 "submission": fingerprint,
+                "input_message_id": user_input.message_id,
                 "session_id": turn.session_id, "cwd": str(turn.working_directory),
                 "model_selection": asdict(selection), "protocol": getattr(client, "protocol", None),
                 "model_display_name": model_display_name,
@@ -485,19 +536,191 @@ class Backend:
                 "tool_policy": session.tool_policy.as_data(),
                 "input_modalities": input_modalities,
                 "supports_image_detail_original": model.supports_image_detail_original,
-            },
+            }, follow_up=from_queue,
         )
-        running = _RunningTurn(turn_id=turn_id, admitted=loop.create_future(), accepts_images=accepts_images)
+        running = _RunningTurn(
+            turn_id=turn_id, selection=selection, admitted=loop.create_future(), accepts_images=accepts_images,
+        )
         self._running[thread_id] = running
         running.task = loop.create_task(self._run(
             session, turn, user_input, running, client,
         ))
-        return {"thread_id": thread_id, "turn_id": turn_id, "state": "running", "replayed": False}
+        return {"thread_id": thread_id, "turn_id": turn_id, "state": "running",
+                "message_id": user_input.message_id, "replayed": False}
+
+    def _validate_submission(self, thread_id: str, turn_id: str) -> None:
+        for name, value in (("thread_id", thread_id), ("turn_id", turn_id)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a nonempty string")
+        if thread_id in self._deleting:
+            raise ValueError("thread removal is in progress")
+
+    def _user_input(self, submission: _TurnInput, turn_id: str) -> UserMessage:
+        if not isinstance(submission.text, str):
+            raise ValueError("text must be a string")
+        display = submission.display
+        if display is not None and not isinstance(display, dict):
+            raise TypeError("message must be an object")
+        message_id = display.get("id") if display is not None else uuid4().hex
+        if not isinstance(message_id, str) or not message_id.strip() or message_id == turn_id:
+            raise ValueError("invalid user message ID")
+        if display is not None and display.get("role") != "user":
+            raise ValueError("the submitted message must have the user role")
+        return self._store.user_message(submission.text, message_id, display)
+
+    def submit_input(self, *, thread_id: str, turn_id: str, **options: Any) -> dict[str, Any]:
+        """Start, append, or queue input using a caller-generated ID scoped to the thread.
+
+        An append receipt identifies the active turn in turn_id and preserves the
+        caller's ID in submission_id. Use the latter to look up delivery in turn_status.
+        Omit protocol to use a connection registered with configure_connection.
+        """
+        self._require_open()
+        self._validate_submission(thread_id, turn_id)
+        submission = self._prepare_submission(thread_id=thread_id, turn_id=turn_id, **options)
+        replay = self._replay_follow_up(thread_id, submission, submission.fingerprint)
+        if replay is not None:
+            return replay
+        running = self._running.get(thread_id)
+        if (running is None and thread_id not in self._follow_ups) or self._store.turn(thread_id, turn_id) is not None:
+            if (receipt := self._check_submission(thread_id, turn_id, submission.fingerprint)) is not None:
+                return receipt
+            return self._start_submission(thread_id, submission)
+        return self._route_follow_up(thread_id, submission, submission.fingerprint, running)
+
+    async def submit_follow_up(
+        self, *, thread_id: str, turn_id: str, expected_turn_id: str, **options: Any,
+    ) -> dict[str, Any]:
+        """Append to the observed turn, or reserve a new turn in the thread's FIFO."""
+        self._require_open()
+        self._validate_submission(thread_id, turn_id)
+        if not isinstance(expected_turn_id, str) or not expected_turn_id.strip() or turn_id == expected_turn_id:
+            raise ValueError("the follow-up needs a distinct target turn ID")
+        submission = self._prepare_submission(thread_id=thread_id, turn_id=turn_id, **options)
+        if submission.message.message_id == expected_turn_id:
+            raise ValueError("invalid user message ID")
+        fingerprint = hashlib.sha256(f"{submission.fingerprint}:{expected_turn_id}".encode()).hexdigest()
+        running = self._running.get(thread_id)
+        if self._store.turn(thread_id, expected_turn_id) is None:
+            raise ValueError("unknown target turn on this thread")
+        target = running if running is not None and running.turn_id == expected_turn_id else None
+        if target is not None and not target.admitted.done() and not target.cancel.is_set():
+            await asyncio.shield(target.admitted)
+            self._require_open()
+            self._validate_submission(thread_id, turn_id)
+        replay = self._replay_follow_up(thread_id, submission, fingerprint)
+        return replay if replay is not None else self._route_follow_up(thread_id, submission, fingerprint, target)
+
+    def _replay_follow_up(
+        self, thread_id: str, submission: _TurnSubmission, fingerprint: str,
+    ) -> dict[str, Any] | None:
+        turn_id = submission.turn_id
+        message = submission.message
+        message_id = message.message_id if message.display is not None else None
+        previous = self._store.follow_up(thread_id, turn_id, message_id)
+        if previous is None:
+            return None
+        if previous["id"] != turn_id or previous["fingerprint"] != fingerprint:
+            raise TurnSubmissionError("submission_conflict", "follow-up ID was already used for another submission")
+        if previous["state"] == "appended" and thread_id not in self._running:
+            return {**self.turn_status(thread_id=thread_id, turn_id=turn_id), "replayed": True}
+        return {**self._follow_up_status(previous), "replayed": True}
+
+    def _route_follow_up(
+        self, thread_id: str, submission: _TurnSubmission, fingerprint: str, running: _RunningTurn | None,
+    ) -> dict[str, Any]:
+        turn_id = submission.turn_id
+        message = submission.message
+        if (running is not None and self._running.get(thread_id) is running
+                and thread_id not in self._follow_ups and not running.cancel.is_set()
+                and running.admitted.done() and running.admitted.result()):
+            session = self._thread(thread_id)
+            if session.accepts_turn_input(running.turn_id):
+                if message.image_paths and not running.accepts_images:
+                    raise ValueError("当前模型不支持图片")
+                session.steer_turn(running.turn_id, message, follow_up=(turn_id, fingerprint))
+                return {"thread_id": thread_id, "turn_id": running.turn_id, "submission_id": turn_id,
+                        "message_id": message.message_id, "state": "appended"}
+
+        model = submission.input.model_info(submission.selection.model_id, submission.client.protocol)
+        if submission.input.reasoning_level is not None:
+            ReasoningLevel(submission.input.reasoning_level)
+        if message.image_paths and InputModality.IMAGE not in (model.input_modalities or ()):
+            raise ValueError("当前模型不支持图片")
+        self._store.queue_follow_up(thread_id, turn_id, message, fingerprint)
+        self._follow_ups.setdefault(thread_id, deque()).append(submission)
+        self._dispatch_follow_up(thread_id)
+        receipt = self._store.follow_up(thread_id, turn_id)
+        assert receipt is not None
+        return self._follow_up_status(receipt)
+
+    def _follow_up_status(self, row: sqlite3.Row) -> dict[str, Any]:
+        state = row["state"]
+        result = {"thread_id": row["thread_id"], "turn_id": row["target_turn_id"], "state": state,
+                  "submission_id": row["id"], "message_id": row["message_id"]}
+        if row["reason"] is not None:
+            result["reason"] = row["reason"]
+        if state in ("failed", "not_applied", "interrupted") and row["text"] is not None:
+            result["input"] = {"message_id": row["message_id"], "text": row["text"],
+                               "display": json.loads(row["display"]) if row["display"] is not None else None}
+        if state == "failed":
+            result.update(event="turn_failed", error=row["reason"])
+        if state == "interrupted":
+            result["event"] = "turn_cancelled"
+        if state == "started":
+            turn = self._store.turn(row["thread_id"], row["target_turn_id"])
+            if turn is not None and turn[1] is not None:
+                result.update(turn[1])
+        return result
+
+    def _dispatch_follow_up(self, thread_id: str) -> None:
+        pending = self._follow_ups.get(thread_id)
+        if not pending or thread_id in self._running or thread_id in self._deleting or self._closing is not None:
+            return
+        submission = pending[0]
+        failure = None
+        try:
+            if not self._retry_settlement(thread_id):
+                raise TurnSubmissionError("conversation_storage", "上一轮的数据库结算尚未确认")
+            self._start_submission(thread_id, submission, from_queue=True)
+        except (TypeError, ValueError, OSError, sqlite3.Error) as error:
+            failure = (error.code if isinstance(error, TurnSubmissionError) else
+                       "conversation_storage" if isinstance(error, sqlite3.Error) else "follow_up_rejected")
+            try:
+                self._store.finish_queued_input(thread_id, submission.turn_id, state="failed", reason=failure)
+            except sqlite3.Error:
+                _LOG.warning("Could not settle queued input %r", submission.turn_id)
+                asyncio.get_running_loop().call_later(1, self._dispatch_follow_up, thread_id)
+                return
+        pending.popleft()
+        if not pending:
+            del self._follow_ups[thread_id]
+        elif thread_id not in self._running:
+            asyncio.get_running_loop().call_soon(self._dispatch_follow_up, thread_id)
+        if failure is not None:
+            self._publish_waiting_outcome("turn_failed", thread_id, submission.turn_id, error=failure)
+
+    def list_active_turns(self, *, thread_id: str | None = None) -> Iterator[dict[str, Any]]:
+        """Return an owner-loop snapshot of running and queued work, in queue order."""
+        self._require_open()
+        rows = []
+        for key, running in self._running.items():
+            if thread_id is None or thread_id == key:
+                rows.append({"thread_id": key, "turn_id": running.turn_id, "state": "running",
+                             "model_selection": asdict(running.selection), "cancelling": running.cancel.is_set()})
+        for key, pending in self._follow_ups.items():
+            if thread_id is None or thread_id == key:
+                for submission in pending:
+                    rows.append({"thread_id": key, "turn_id": submission.turn_id, "state": "queued",
+                                 "model_selection": asdict(submission.selection),
+                                 "message_id": submission.message.message_id})
+        yield from rows
 
     def turn_status(self, *, thread_id: str, turn_id: str, message_id: str | None = None) -> dict[str, Any]:
         self._require_open()
         record = self._store.turn(thread_id, turn_id)
-        if record is None and message_id is None:
+        follow_up = self._store.follow_up(thread_id, turn_id) if record is None else None
+        if record is None and follow_up is None and message_id is None:
             raise ValueError("unknown turn ID on this thread")
         running = self._running.get(thread_id)
         outcome = record[1] if record is not None else None
@@ -505,13 +728,19 @@ class Backend:
             self._recover_thread(thread_id)
             if record is not None and outcome is None:
                 _, outcome = self._store.turn(thread_id, turn_id)
-        if outcome is None and (running is None or record is None):
+            elif follow_up is not None and follow_up["state"] == "appended":
+                follow_up = self._store.follow_up(thread_id, turn_id)
+        if follow_up is not None:
+            status = self._follow_up_status(follow_up)
+        elif outcome is None and (running is None or record is None):
             status = self._settlement_unknown(thread_id, turn_id)
         else:
             state = "running" if outcome is None else {
                 "turn_completed": "succeeded", "turn_failed": "failed", "turn_cancelled": "interrupted",
             }[outcome["event"]]
             status = {"thread_id": thread_id, "turn_id": turn_id, "state": state, **(outcome or {})}
+            if (initial_message := self._store.turn_input_message(thread_id, turn_id)) is not None:
+                status["message_id"] = initial_message
         if message_id is not None:
             delivery = self._store.input_delivery(thread_id, message_id)
             if delivery is None:
@@ -551,7 +780,19 @@ class Backend:
         self._require_open()
         running = self._running.get(thread_id)
         if running is not None and running.turn_id == turn_id:
-            self._interrupt(self._thread(thread_id), running)
+            record = self._store.turn(thread_id, turn_id)
+            if record is not None and record[1] is None:
+                self._interrupt(self._thread(thread_id), running)
+        elif pending := self._follow_ups.get(thread_id):
+            for submission in pending:
+                if submission.turn_id == turn_id:
+                    self._store.finish_queued_input(thread_id, turn_id, state="interrupted", reason="cancelled")
+                    pending.remove(submission)
+                    if not pending:
+                        del self._follow_ups[thread_id]
+                    self._publish_waiting_outcome("turn_cancelled", thread_id, turn_id)
+                    self._dispatch_follow_up(thread_id)
+                    break
         return self.turn_status(thread_id=thread_id, turn_id=turn_id)
 
     async def _review_tool(self, action: ActionReview) -> bool:
@@ -608,11 +849,11 @@ class Backend:
         self._require_open()
         self._store.delete_workspace(workspace_id)
 
-    def move_conversation(self, thread_id: str, workspace_id: str | None) -> None:
+    def move_conversation(self, thread_id: str, workspace_id: str | None = None) -> None:
         self._require_open()
         self._store.move_thread(thread_id, workspace_id)
 
-    def find_messages(self, query: str | None) -> Iterator[dict[str, Any]]:
+    def find_messages(self, query: str | None = None) -> Iterator[dict[str, Any]]:
         self._require_open()
         with self._store.read_snapshot() as snapshot:
             yield from snapshot.find_messages(query)
@@ -658,7 +899,7 @@ class Backend:
         self._invalidate_history(thread_id)
 
     def update_conversation(
-        self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None,
+        self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None = None,
         model_selection: dict[str, str] | None = None,
     ) -> None:
         self._require_open()
@@ -696,13 +937,17 @@ class Backend:
             if session is not None:
                 await session.unified_exec_manager.terminate_all_processes()
             self._store.delete_thread(thread_id)
+            for submission in self._follow_ups.pop(thread_id, ()):
+                self._publish_waiting_outcome("turn_cancelled", thread_id, submission.turn_id)
+            self._submitted_clients.pop(thread_id, None)
             self._pending_settlements.pop(thread_id, None)
         finally:
             del self._deleting[thread_id]
+            self._dispatch_follow_up(thread_id)
 
     def _require_inactive(self, thread_id: str) -> None:
         self._require_open()
-        if thread_id in self._running:
+        if thread_id in self._running or thread_id in self._follow_ups or thread_id in self._deleting:
             raise ValueError("请等待当前回复结束后再修改消息")
 
     def _invalidate_history(self, thread_id: str) -> None:
@@ -743,6 +988,15 @@ class Backend:
             raise ValueError("unknown connection ID")
         return ModelSelection(connection_id=connection_id, model_id=model_id)
 
+    def _submission_client(self, thread_id: str, connection_id: str) -> ModelAdapter:
+        client = self._clients.get(connection_id)
+        if client is not None:
+            return client
+        client = self._submitted_clients.get(thread_id)
+        if client is None or client.connection_id != connection_id:
+            raise ValueError("unknown connection ID")
+        return client
+
     def _client_for_step(self, connection_id: str) -> ModelAdapter:
         client = self._clients.get(connection_id)
         if client is None:
@@ -767,11 +1021,18 @@ class Backend:
                 *(session.unified_exec_manager.terminate_all_processes() for session in self._threads),
                 return_exceptions=True,
             )
+            self._store.interrupt_queued_follow_ups(reason="backend_shutdown")
+            for thread_id, pending in self._follow_ups.items():
+                for submission in pending:
+                    self._publish_waiting_outcome("turn_failed", thread_id, submission.turn_id,
+                                                  error="backend_shutdown")
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
         finally:
             self._clients.clear()
+            self._submitted_clients.clear()
+            self._follow_ups.clear()
             try:
                 await self._model_http_client.aclose()
             finally:
@@ -842,18 +1103,12 @@ class Backend:
         finally:
             if not running.admitted.done():
                 running.admitted.set_result(False)
+            if running.cleanup is not None:
+                await asyncio.gather(running.cleanup, return_exceptions=True)
             del self._running[turn.thread_id]
             if self._report_turn_cleanup:
-                self._report_cleanup(turn, running.cleanup)
-
-    def _report_cleanup(self, turn: TurnContext, cleanup: asyncio.Task[None] | None) -> None:
-        def publish(_task: asyncio.Task[None] | None = None) -> None:
-            self._publish("turn_cleanup_finished", turn.thread_id, turn.sub_id)
-
-        if cleanup is None or cleanup.done():
-            publish()
-        else:
-            cleanup.add_done_callback(publish)
+                self._publish("turn_cleanup_finished", turn.thread_id, turn.sub_id)
+        self._dispatch_follow_up(turn.thread_id)
 
     def _interrupt(self, session: Session, turn: _RunningTurn) -> None:
         turn.cancel.set()
@@ -918,6 +1173,11 @@ class Backend:
         self._events._publish({
             "event": event, "thread_id": thread_id, "turn_id": turn_id, **fields,
         })
+
+    def _publish_waiting_outcome(self, event: str, thread_id: str, turn_id: str, **fields: Any) -> None:
+        self._publish(event, thread_id, turn_id, **fields)
+        if self._report_turn_cleanup:
+            self._publish("turn_cleanup_finished", thread_id, turn_id)
 
     def _publish_assistant_text(self, thread_id: str, update: AssistantTextUpdate, assistant_id: str) -> None:
         running = self._running[thread_id]

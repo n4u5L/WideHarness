@@ -245,14 +245,8 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, conversati
         } else {
             null
         }
-        if (state.isBackendTurnActive(conversation.id)) {
-            if (messageId != null) {
-                actionError = "请等待当前回复结束后再修改消息"
-                return
-            }
-            state.appendBackendInput(conversation.id, UIMessage.user("").copy(parts = parts))
-            chat.followBottom = true
-            input.clearInput()
+        if (messageId != null && state.isBackendTurnActive(conversation.id)) {
+            actionError = "请等待当前回复结束后再修改消息"
             return
         }
         if (config != null) {
@@ -261,7 +255,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, conversati
                 if (message.toText().isBlank()) "图片" else message.summaryAsText(36)
             }
             chat.followBottom = true
-            state.startBackendTurn(conversation.copy(title = title, reasoningLevel = reasoningLevel), message, config)
+            state.sendBackendInput(conversation.copy(title = title, reasoningLevel = reasoningLevel), message, config)
         } else {
             conversation.messages.firstOrNull { it.id == messageId }?.let { message ->
                 state.saveMessage(conversation, message.copy(parts = parts))

@@ -153,20 +153,21 @@ class Output:
 
 
 _ROW_OPERATIONS = {"list_conversations", "list_workspaces", "read_conversation", "find_messages",
-                   "list_pending_approvals"}
-_DESKTOP_OPERATIONS = {"configure_connection", "start_thread", "start_turn", "select_model",
-                      "list_pending_approvals"}
-_OPERATIONS = _ROW_OPERATIONS | _DESKTOP_OPERATIONS | {
-    "submit_turn", "turn_status", "cancel_turn", "resolve_tool_approval", "queue_turn_input",
+                   "list_pending_approvals", "list_active_turns"}
+_OPERATIONS = _ROW_OPERATIONS | {
+    "configure_connection", "start_thread", "start_turn", "select_model",
+    "submit_turn", "submit_input", "submit_follow_up", "turn_status", "cancel_turn",
+    "resolve_tool_approval", "queue_turn_input", "steer_turn",
     "save_workspace", "delete_workspace", "move_conversation", "save_message", "update_conversation",
     "set_favorite", "delete_message", "delete_conversation", "fork_conversation",
 }
+_ASYNC_COMMANDS = {"submit_follow_up", "queue_turn_input", "steer_turn", "delete_conversation"}
 
 
 def _dispatch(backend: Backend, operation: str, params: dict[str, Any]):
     if operation == "configure_connection" and "http_client" in params:
         raise ValueError("http_client is available through the in-process API")
-    if operation in {"submit_turn", "start_turn", "queue_turn_input", "save_message"} and "message" in params:
+    if operation in {"submit_turn", "submit_input", "submit_follow_up", "start_turn", "queue_turn_input", "save_message"} and "message" in params:
         if "display" in params:
             raise ValueError("provide one message display")
         params["display"] = params.pop("message")
@@ -174,20 +175,13 @@ def _dispatch(backend: Backend, operation: str, params: dict[str, Any]):
         from .tool_policy import ToolPolicy
 
         params["tool_policy"] = ToolPolicy.from_data(params["tool_policy"])
-    if operation == "move_conversation":
-        params.setdefault("workspace_id", None)
-    if operation == "update_conversation":
-        params.setdefault("reasoning_level", None)
-    if operation == "find_messages":
-        params.setdefault("query", None)
-    return getattr(backend, operation)(**params)
+    return backend.call(operation, **params)
 
 
 class WorkerConnection:
-    def __init__(self, backend: Backend, output: Output, *, desktop: bool = False) -> None:
+    def __init__(self, backend: Backend, output: Output) -> None:
         self._backend = backend
         self._output = output
-        self._desktop = desktop
         self._history: asyncio.Task[None] | None = None
         self._row_requests: deque[tuple[str, str, dict[str, Any]]] = deque()
         self._commands: set[asyncio.Task[None]] = set()
@@ -200,9 +194,7 @@ class WorkerConnection:
                 operation = command.pop("operation", None)
                 if not isinstance(request_id, str) or not 0 < len(request_id) <= 256 or request_id in self._ids:
                     raise ValueError("expected a distinct request ID")
-                if not isinstance(operation, str) or operation not in _OPERATIONS or (
-                    not self._desktop and operation in _DESKTOP_OPERATIONS
-                ):
+                if not isinstance(operation, str) or operation not in _OPERATIONS:
                     self._output.send(frame({"reply_to": request_id, "error": "unknown backend operation"}))
                     continue
                 if operation in _ROW_OPERATIONS:
@@ -214,7 +206,7 @@ class WorkerConnection:
                     self._row_requests.append((request_id, operation, command))
                     if self._history is None or self._history.done():
                         self._history = asyncio.create_task(self._stream_rows())
-                elif operation in {"queue_turn_input", "delete_conversation"}:
+                elif operation in _ASYNC_COMMANDS:
                     if len(self._commands) >= 8:
                         self._output.send(frame({"reply_to": request_id, "error": "too many pending operations"}))
                         continue
@@ -222,6 +214,7 @@ class WorkerConnection:
                     task = asyncio.create_task(self._command(request_id, operation, command))
                     self._commands.add(task)
                     task.add_done_callback(self._commands.discard)
+                    await asyncio.sleep(0)
                 else:
                     await self._command(request_id, operation, command)
         finally:
@@ -246,13 +239,13 @@ class WorkerConnection:
     async def _command(self, request_id: str, operation: str, params: dict[str, Any]) -> None:
         try:
             result = _dispatch(self._backend, operation, params)
-            if operation in {"queue_turn_input", "delete_conversation"}:
+            if operation in _ASYNC_COMMANDS:
                 result = await result
             if operation == "queue_turn_input":
                 result = {"queued": result}
             if operation in {"submit_turn", "start_turn"}:
                 await asyncio.sleep(0)
-            if result is not None and operation != "cancel_turn":
+            if result is not None:
                 self._output.send(frame({"reply_to": request_id, "rows": [result]}))
             self._output.send(frame({"reply_to": request_id}))
         except (TypeError, ValueError, KeyError, OSError, sqlite3.Error) as error:

@@ -49,7 +49,7 @@ class DesktopService:
     async def _serve_connection(self, reader, writer, output: Output) -> None:
         output.send(frame({"ready": True}))
         try:
-            await WorkerConnection(self.backend, output, desktop=True).run(lambda: read_stream(reader))
+            await WorkerConnection(self.backend, output).run(lambda: read_stream(reader))
         except (EOFError, OSError, ValueError, TimeoutError):
             pass
         finally:
@@ -177,7 +177,7 @@ async def _serve(args: argparse.Namespace) -> None:
         service.backend = Backend(
             executor=executor, environment_id="local", default_cwd=cwd, database_path=database,
             database_lock=acquire_database(database), allow_login_shell=args.allow_login_shell,
-            approval_available=args.approvals, event_sink=service.publish,
+            approval_available=args.approvals, event_sink=service.publish, report_turn_cleanup=True,
         )
         if sys.platform == "win32":
             from .windows_pipe import PipeListener
