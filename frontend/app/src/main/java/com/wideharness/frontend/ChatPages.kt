@@ -1,5 +1,8 @@
 package com.wideharness.frontend
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -10,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -34,7 +38,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PermanentDrawerSheet
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
@@ -181,12 +187,15 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
     }
     var showWorkspacePicker by remember(conversation.id) { mutableStateOf(false) }
     var followBottom by remember(conversation.id) { mutableStateOf(true) }
+    var actionError by remember(conversation.id) { mutableStateOf<String?>(null) }
     val model = state.modelProviders.flatMap { it.models }.firstOrNull { it.id == state.models.chatModelId }
     val workspace = state.workspaces.firstOrNull { it.id == conversation.workspaceId }
     val reasoningLevel = conversation.reasoningLevel ?: state.assistant.reasoningLevel
     val loading = state.isBackendTurnActive(conversation.id)
     val queuedInputs = state.queuedInputCount(conversation.id)
     val messagesLoaded = state.hasLoadedMessages(conversation.id)
+    val backendError = state.backendErrors[conversation.id]
+    val needsOutcomeCheck = state.hasUnconfirmedTurn(conversation.id)
 
     LaunchedEffect(conversation.id) { state.loadMessages(conversation.id) }
 
@@ -195,26 +204,23 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         if (failedInput != null && input.isEmpty()) input.setContents(failedInput.parts)
     }
 
-    LaunchedEffect(state.backendErrors[conversation.id]) {
-        state.backendErrors[conversation.id]?.let { toaster.show("后端：$it") }
-    }
-
     fun send() {
         if (input.isEmpty() || !messagesLoaded || state.isPreparingTurn(conversation.id)) return
+        actionError = null
         val messageId = input.editingMessage
         val parts = input.getContents()
         val activeConfig = state.activeModelConfig(conversation.id)
         val config = if (messageId == null) {
             val selected = activeConfig ?: state.backendModelConfig(reasoningLevel) ?: run {
-                toaster.show("请在设置中启用服务商并选择受支持的聊天模型")
+                actionError = "请在设置中启用服务商并选择受支持的聊天模型"
                 return
             }
             if (parts.any { it !is UIMessagePart.Text && it !is UIMessagePart.Image }) {
-                toaster.show("聊天支持文字和图片")
+                actionError = "聊天支持文字和图片"
                 return
             }
             if (parts.any { it is UIMessagePart.Image } && Modality.IMAGE !in selected.inputModalities) {
-                toaster.show("当前模型不支持图片，请选择支持图片的模型")
+                actionError = "当前模型不支持图片，请选择支持图片的模型"
                 return
             }
             selected
@@ -223,7 +229,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         }
         if (state.isBackendTurnActive(conversation.id)) {
             if (messageId != null) {
-                toaster.show("请等待当前回复结束后再修改消息")
+                actionError = "请等待当前回复结束后再修改消息"
                 return
             }
             state.appendBackendInput(conversation.id, UIMessage.user("").copy(parts = parts))
@@ -264,7 +270,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         if (state.fieldValue("assistant/${state.assistant.id}/gradient") == "true") {
             MeshGradientBackground(background)
         } else {
-            androidx.compose.material3.Surface(background, color = MaterialTheme.colorScheme.background) {}
+            Surface(background, color = MaterialTheme.colorScheme.background) {}
         }
         Scaffold(
             modifier = Modifier.imePadding(),
@@ -321,9 +327,21 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
             },
             bottomBar = {
                 Column {
-                    if (!loading && state.hasUnconfirmedTurn(conversation.id)) {
-                        androidx.compose.material3.TextButton(onClick = { state.retryTurnOutcome(conversation.id) }) {
-                            Text("轮次结果尚未确认，重试读取")
+                    if (messagesLoaded) {
+                        val error = if (needsOutcomeCheck) backendError ?: "轮次结果尚未确认" else actionError ?: backendError
+                        if (error != null) {
+                            ChatErrorNotice(error, Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                                if (needsOutcomeCheck) {
+                                    TextButton(onClick = { state.retryTurnOutcome(conversation.id) }, enabled = !loading) {
+                                        Text("重试读取结果")
+                                    }
+                                } else {
+                                    TextButton(onClick = {
+                                        if (actionError != null) actionError = null
+                                        else state.dismissBackendError(conversation.id)
+                                    }) { Text("关闭") }
+                                }
+                            }
                         }
                     }
                     if (queuedInputs > 0) {
@@ -357,12 +375,11 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
                 if (!messagesLoaded) {
-                    val error = state.backendErrors[conversation.id]
-                    if (error == null) {
+                    if (backendError == null) {
                         androidx.compose.material3.CircularProgressIndicator(Modifier.align(Alignment.Center))
                     } else {
-                        Button(onClick = { state.retryMessages(conversation.id) }, modifier = Modifier.align(Alignment.Center)) {
-                            Text("重试读取对话")
+                        ChatErrorNotice(backendError, Modifier.align(Alignment.Center).padding(16.dp)) {
+                            TextButton(onClick = { state.retryMessages(conversation.id) }) { Text("重试读取对话") }
                         }
                     }
                 } else if (conversation.messages.isEmpty()) {
@@ -397,8 +414,9 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                 onRegenerate = null,
                                 onEdit = {
                                     if (state.isBackendTurnActive(conversation.id)) {
-                                        toaster.show("请等待当前回复结束后再修改消息")
+                                        actionError = "请等待当前回复结束后再修改消息"
                                     } else {
+                                        actionError = null
                                         input.editingMessage = message.id
                                         input.setContents(message.parts)
                                     }
@@ -410,7 +428,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                 },
                                 isFavorite = message.id in conversation.favoriteMessageIds,
                                 onToggleFavorite = { state.toggleFavorite(conversation.id, message.id) },
-                                onOpenAttachment = { toaster.show("无法打开此附件") },
+                                onOpenAttachment = { actionError = "无法打开此附件" },
                             )
                         }
                         item { Spacer(Modifier.height(1.dp)) }
@@ -448,6 +466,27 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         onManage = { showWorkspacePicker = false; navigation.open(Destination.Workspaces) },
         onDismiss = { showWorkspacePicker = false },
     )
+}
+
+@Composable
+private fun ChatErrorNotice(message: String, modifier: Modifier, action: @Composable () -> Unit) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+            SelectionContainer {
+                Text(
+                    message,
+                    modifier = Modifier.padding(top = 8.dp).heightIn(max = 96.dp).verticalScroll(rememberScrollState()),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Box(Modifier.align(Alignment.End)) { action() }
+        }
+    }
 }
 
 @Composable

@@ -258,9 +258,13 @@ class ResponsesAdapter(ModelAdapter):
 
     def _item(
         self, request: SamplingRequest, tools: WireTools, item: JsonObject,
-        *, message_id: str | None,
+        *, message_id: str | None, allow_incomplete_text: bool = False,
     ) -> SamplingEvent | None:
-        if item.get("status") not in (None, "completed"):
+        status = item.get("status")
+        if status not in (None, "completed") and not (
+            allow_incomplete_text and status == "incomplete" and item.get("type") == "message"
+            and item.get("role") == "assistant"
+        ):
             return None
         match item.get("type"):
             case "shell_call":
@@ -311,6 +315,8 @@ class ResponsesAdapter(ModelAdapter):
                         "commentary": AssistantPhase.COMMENTARY,
                         "partial_answer": AssistantPhase.PARTIAL_ANSWER,
                     }.get(item.get("phase"), AssistantPhase.FINAL_ANSWER)
+                    if status == "incomplete":
+                        return OutputItemDone(AssistantMessage(text, phase=phase, message_id=message_id))
                     return self.text(request, item, text, phase=phase, message_id=message_id)
         return self.opaque(request, item)
 
@@ -343,7 +349,7 @@ class ResponsesAdapter(ModelAdapter):
                 message_ids[key] = value
             return value
 
-        def accept(item: JsonObject, index: object) -> SamplingEvent | None:
+        def accept(item: JsonObject, index: object, *, allow_incomplete_text: bool = False) -> SamplingEvent | None:
             nonlocal has_calls
             item_id = item.get("id")
             if type(index) is int and index in seen_indices:
@@ -351,7 +357,7 @@ class ResponsesAdapter(ModelAdapter):
             if isinstance(item_id, str) and item_id in seen_ids:
                 return None
             result = self._item(
-                request, tools, item, message_id=message_id(item_id, index),
+                request, tools, item, message_id=message_id(item_id, index), allow_incomplete_text=allow_incomplete_text,
             )
             if result is not None:
                 if type(index) is int:
@@ -399,7 +405,15 @@ class ResponsesAdapter(ModelAdapter):
             else:
                 timing.covered = False
 
-        async for event in events:
+        stream_error = None
+        while True:
+            try:
+                event = await anext(events, None)
+            except ModelAPIError as error:
+                if not error.stream_interrupted:
+                    raise
+                stream_error = error
+                break
             if event is None:
                 break
             if event.get("error") is not None:
@@ -498,10 +512,30 @@ class ResponsesAdapter(ModelAdapter):
                     response = as_object(event.get("response"), "incomplete Responses response")
                     details = as_object(response.get("incomplete_details") or {}, "incomplete details")
                     reason = details.get("reason", "unknown")
+                    if reason == "max_output_tokens":
+                        output = array(response.get("output", []), "Responses output")
+                        if output:
+                            done_items = [(as_object(item, "Responses output item"), index, timing.received_ns)
+                                          for index, item in enumerate(output)]
+                        stream_error = ModelAPIError(
+                            "Responses reached its output limit", kind="output_limit", code="max_output_tokens", body=event,
+                        )
+                        break
                     raise ModelAPIError(
-                        f"Responses stopped with an incomplete response ({reason})", kind="incomplete", body=event,
+                        f"Responses stopped with an incomplete response ({reason})", kind="remote_incomplete", body=event,
                     )
                 case "response.cancelled" | "response.canceled":
                     raise ModelAPIError("Responses cancelled the response", kind="remote_cancelled", body=event)
                 case "error":
                     raise api_error(event)
+
+        if all(type(index) is int for _, index, _ in done_items):
+            done_items.sort(key=lambda entry: entry[1])
+        truncated = stream_error is not None and stream_error.kind == "output_limit"
+        for item, index, _ in done_items:
+            if item.get("type") == "message" and item.get("role") == "assistant":
+                result = accept(item, index, allow_incomplete_text=truncated)
+                if isinstance(result, OutputItemDone) and isinstance(result.item, AssistantMessage):
+                    yield result
+        if stream_error is not None:
+            raise stream_error

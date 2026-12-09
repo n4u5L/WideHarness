@@ -4,7 +4,7 @@ from enum import Enum
 
 import httpx
 
-from ._common import ModelAdapter
+from ._common import DefaultModelHttpClient, ModelAdapter
 from ._sse import ModelAPIError, NativeEvent, NativeResponse
 from .anthropic import AnthropicMessagesAdapter
 from .chat_completions import ChatCompletionsAdapter
@@ -41,6 +41,7 @@ def create_model_client(
     instructions: str | None = None,
     max_output_tokens: int | None = None,
     http_client: httpx.AsyncClient | None = None,
+    default_http_client: DefaultModelHttpClient | None = None,
     anthropic_version: str | None = None,
     replay_secret: bytes | None = None,
     headers: dict[str, str] | None = None,
@@ -54,7 +55,7 @@ def create_model_client(
     configuration = dict(
         connection_id=connection_id, api_key=api_key, base_url=base_url,
         instructions=instructions, max_output_tokens=max_output_tokens, http_client=http_client,
-        replay_secret=replay_secret, headers=headers,
+        default_http_client=default_http_client, replay_secret=replay_secret, headers=headers,
     )
     if anthropic_version is not None:
         if protocol is not ModelProtocol.ANTHROPIC_MESSAGES:

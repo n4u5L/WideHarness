@@ -330,6 +330,8 @@ class ChatCompletionsAdapter(ModelAdapter):
                         yield self.text(request, native, visible, message_id=message_id)
                     elif reasoning:
                         yield self.opaque(request, native)
+                if finish_reason == "length":
+                    raise ModelAPIError("Chat Completions reached its output limit", kind="output_limit", code="max_output_tokens")
                 if finish_reason not in ("stop", "tool_calls"):
                     raise ModelAPIError(f"Chat Completions stopped with {finish_reason}")
                 if finish_reason == "tool_calls":

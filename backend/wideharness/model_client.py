@@ -202,7 +202,7 @@ class ModelClientSession(Protocol):
         A complete assistant item with the same message ID replaces its draft.
         Only complete items are recorded for model replay.
         Publish native state before the tool call that needs it for replay.
-        Raise RetryableSamplingError for recoverable failures. The next request
+        Raise RetryableSamplingError only when a new request is safe. The next request
         includes the items already committed and their tool results. An adapter
         that can redeliver a call must preserve its delivery identity. Only the
         originating connection may reuse opaque continuation state.

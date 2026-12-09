@@ -6,11 +6,12 @@ import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
 from hashlib import sha256
 from hmac import digest
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from secrets import token_bytes
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -332,8 +333,30 @@ def result_image(output: ToolOutput, request: SamplingRequest) -> ImageToolResul
 _PROCESS_REPLAY_SECRET = token_bytes(32)
 
 
+class DefaultModelHttpClient:
+    """Lazily open a connection pool on its owner's event loop."""
+
+    def __init__(self) -> None:
+        self._client: httpx.AsyncClient | None = None
+        self._closed = False
+
+    def get(self) -> httpx.AsyncClient:
+        if self._closed:
+            raise RuntimeError("model HTTP client is closed")
+        if self._client is None:
+            # Keep provider cookies from carrying over to another request.
+            cookies = CookieJar(policy=DefaultCookiePolicy(allowed_domains=()))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15), cookies=cookies)
+        return self._client
+
+    async def aclose(self) -> None:
+        self._closed = True
+        if self._client is not None:
+            await self._client.aclose()
+
+
 class ModelAdapter(ABC):
-    """A single connection. The caller owns any injected HTTP client."""
+    """A single connection. Call aclose() to release its owned HTTP client."""
 
     protocol: str
     default_base_url: str
@@ -350,6 +373,7 @@ class ModelAdapter(ABC):
         self, *, connection_id: str, api_key: str | None, base_url: str | None = None,
         instructions: str | None = None, max_output_tokens: int | None = None,
         http_client: httpx.AsyncClient | None = None,
+        default_http_client: DefaultModelHttpClient | None = None,
         replay_secret: bytes | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
@@ -376,6 +400,8 @@ class ModelAdapter(ABC):
         self.instructions = instructions
         self.max_output_tokens = max_output_tokens
         self._http_client = http_client
+        self._default_http_client = default_http_client or DefaultModelHttpClient()
+        self._owns_default_http_client = default_http_client is None and http_client is None
         self._replay_secret = replay_secret if replay_secret is not None else _PROCESS_REPLAY_SECRET
         self._transport_scope = uuid4().hex if http_client is not None else None
 
@@ -398,13 +424,12 @@ class ModelAdapter(ABC):
             and self._http_client is other._http_client
         )
 
-    @asynccontextmanager
-    async def _client(self) -> AsyncIterator[httpx.AsyncClient]:
-        if self._http_client is not None:
-            yield self._http_client
-        else:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as client:
-                yield client
+    def _client(self) -> httpx.AsyncClient:
+        return self._http_client if self._http_client is not None else self._default_http_client.get()
+
+    async def aclose(self) -> None:
+        if self._owns_default_http_client:
+            await self._default_http_client.aclose()
 
     @abstractmethod
     def request_body(self, request: SamplingRequest, tools: WireTools) -> JsonObject: ...
@@ -429,8 +454,9 @@ class ModelAdapter(ABC):
     async def _native_request(
         self, method: str, path: str, *, payload: JsonObject | None = None, query: JsonObject | None = None,
     ) -> NativeResponse:
-        async with self._client() as client:
-            return await request_json(client, method, self.base_url + path, self.request_headers(), payload, query)
+        return await request_json(
+            self._client(), method, self.base_url + path, self.request_headers(), payload, query,
+        )
 
     async def create_native(self, payload: JsonObject, *, model: str | None = None) -> NativeResponse:
         """Send a provider-native JSON request. The caller interprets the result status and fields."""
@@ -442,21 +468,20 @@ class ModelAdapter(ABC):
         self, method: str, path: str, *, payload: JsonObject | None = None, query: JsonObject | None = None,
     ) -> AsyncGenerator[NativeEvent, None]:
         request_id = None
-        async with self._client() as client:
-            async with aclosing(stream_events(
-                client, method, self.base_url + path, self.request_headers(), payload, query,
-                require_framed_eof=self.native_framed_eof,
-            )) as frames:
-                async for frame in frames:
-                    request_id = frame.request_id
-                    if frame.data is None and not self.native_done_sentinel:
-                        raise ModelAPIError("unexpected [DONE] sentinel", request_id=request_id)
-                    if frame.data is not None and (frame.type == "error" or frame.data.get("error") is not None):
-                        raise api_error(frame.data, request_id=request_id)
-                    finished = frame.data is None or frame.type in self.native_end_events
-                    yield frame
-                    if finished:
-                        return
+        async with aclosing(stream_events(
+            self._client(), method, self.base_url + path, self.request_headers(), payload, query,
+            require_framed_eof=self.native_framed_eof,
+        )) as frames:
+            async for frame in frames:
+                request_id = frame.request_id
+                if frame.data is None and not self.native_done_sentinel:
+                    raise ModelAPIError("unexpected [DONE] sentinel", request_id=request_id)
+                if frame.data is not None and (frame.type == "error" or frame.data.get("error") is not None):
+                    raise api_error(frame.data, request_id=request_id)
+                finished = frame.data is None or frame.type in self.native_end_events
+                yield frame
+                if finished:
+                    return
         if not self.native_framed_eof:
             raise ModelAPIError("model stream closed before its terminal event", kind="incomplete", request_id=request_id)
 
@@ -489,21 +514,20 @@ class ModelAdapter(ABC):
         tools = WireTools(request.tools)
         payload = self.request_body(request, tools)
         timing = StreamTiming(covered=self.base_url == self.default_base_url)
-        async with self._client() as client:
-            events = stream_sse(
-                client, self.base_url + path, self.request_headers(), payload, params=self.native_stream_query,
-                require_framed_eof=self.native_framed_eof, timing=timing,
-            )
-            try:
-                async with aclosing(events), aclosing(self.decode(request, tools, events, timing)) as decoded:
-                    async for event in decoded:
-                        yield event
-                        if isinstance(event, Completed):
-                            return
-            except ModelAPIError as error:
-                if error.retryable_before_send:
-                    raise RetryableSamplingError(str(error)) from error
-                raise
+        events = stream_sse(
+            self._client(), self.base_url + path, self.request_headers(), payload, params=self.native_stream_query,
+            require_framed_eof=self.native_framed_eof, timing=timing,
+        )
+        try:
+            async with aclosing(events), aclosing(self.decode(request, tools, events, timing)) as decoded:
+                async for event in decoded:
+                    yield event
+                    if isinstance(event, Completed):
+                        return
+        except ModelAPIError as error:
+            if error.retryable_before_send:
+                raise RetryableSamplingError(str(error)) from error
+            raise
         raise ModelAPIError("model stream closed before completion", kind="incomplete")
 
     def native(self, item: ModelOutputItem, request: SamplingRequest) -> JsonObject | None:

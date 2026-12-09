@@ -278,6 +278,8 @@ class AnthropicMessagesAdapter(ModelAdapter):
             elif kind == "message_stop":
                 if message_id is None or active or finished or stop_reason is None:
                     raise ModelAPIError("Messages stopped before its blocks or stop reason were complete")
+                if stop_reason == "max_tokens":
+                    raise ModelAPIError("Messages reached its output limit", kind="output_limit", code="max_output_tokens")
                 if stop_reason not in ("end_turn", "tool_use", "stop_sequence", "refusal", "pause_turn"):
                     raise ModelAPIError(f"Messages stopped with {stop_reason}")
                 uncached = token_count(usage.get("input_tokens"))

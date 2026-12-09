@@ -25,7 +25,7 @@ from .environment_selection import Environment, EnvironmentConfig, TurnEnvironme
 from .file_tools import ImageToolResult
 from .message_stats import MessageStats
 from .model_adapters import ModelAPIError, ModelProtocol, create_model_client
-from .model_adapters._common import ModelAdapter, call_arguments, result_data
+from .model_adapters._common import DefaultModelHttpClient, ModelAdapter, call_arguments, result_data
 from .model_client import (
     AssistantMessage, AssistantTextDelta, AssistantTextUpdate, ConversationItem, ModelResponseEnd,
     ResponseStatus, RetryableSamplingError, ToolOutput, UserMessage,
@@ -202,6 +202,7 @@ class Backend:
         self._events = _EventReader(self._require_owner, event_sink)
         self._report_turn_cleanup = report_turn_cleanup
         self._clients: dict[str, ModelAdapter] = {}
+        self._model_http_client = DefaultModelHttpClient()
         self._database_lock = database_lock
         try:
             self._store = ThreadStore(database_path, image_directory=image_directory)
@@ -288,7 +289,7 @@ class Backend:
         client = create_model_client(
             protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
             instructions=instructions, max_output_tokens=max_output_tokens, http_client=http_client,
-            replay_secret=self._replay_secret, headers=headers,
+            default_http_client=self._model_http_client, replay_secret=self._replay_secret, headers=headers,
         )
         previous = self._clients.get(connection_id)
         if not isinstance(previous, ModelAdapter) or not previous.same_configuration(client):
@@ -391,7 +392,7 @@ class Backend:
         protocol = ModelProtocol(protocol)
         client = create_model_client(
             protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
-            replay_secret=self._replay_secret, headers=headers,
+            default_http_client=self._model_http_client, replay_secret=self._replay_secret, headers=headers,
         )
         fingerprint = submission.fingerprint((model_id, client.replay_origin))
         if (receipt := self._check_submission(thread_id, turn_id, fingerprint)) is not None:
@@ -747,10 +748,13 @@ class Backend:
         finally:
             self._clients.clear()
             try:
-                self._store.close()
+                await self._model_http_client.aclose()
             finally:
-                self._database_lock.close()
-                self._events._finish()
+                try:
+                    self._store.close()
+                finally:
+                    self._database_lock.close()
+                    self._events._finish()
 
     async def _run(
         self, session: Session, turn: TurnContext,

@@ -10,7 +10,7 @@ from .conversation_codec import encode_item
 from .file_tools import ImageToolResult, load_image
 from .history import history_for_sampling
 from .model_adapters._common import ModelAdapter, estimated_input_tokens
-from .model_adapters._sse import ModelAPIError
+from .model_adapters._sse import ModelAPIError, sampling_retry_delay
 from .model_client import (
     AssistantMessage, Completed, ConversationItem, ModelClientSession, ModelResponseEnd,
     OutputItemDone, RetryableSamplingError, SamplingRequest, ToolOutput, TurnInterrupted, UserMessage,
@@ -127,11 +127,12 @@ async def _summarize(request: SamplingRequest, client: ModelClientSession, max_r
                             raise ContextBudgetError("the compaction model attempted a tool call")
                         if isinstance(event.item, AssistantMessage) and event.item.is_final_answer:
                             text.append(event.item.text)
-            raise RetryableSamplingError("compaction stream closed before completion")
-        except RetryableSamplingError:
-            if attempt == max_retries:
+            raise ModelAPIError("compaction stream closed before completion", kind="incomplete")
+        except (ModelAPIError, RetryableSamplingError) as error:
+            delay = sampling_retry_delay(error, attempt)
+            if delay is None or attempt == max_retries:
                 raise
-            await asyncio.sleep(0.2 * 2 ** min(attempt, 4))
+            await asyncio.sleep(delay)
     raise AssertionError("compaction retry loop exhausted")
 
 

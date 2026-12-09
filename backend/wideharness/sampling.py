@@ -9,6 +9,7 @@ from .compaction import ContextBudgetError, measure_request, prepare_request
 from .environment_selection import TurnEnvironmentSnapshot
 from .features import Feature, Features
 from .model_adapters import ModelAPIError
+from .model_adapters._sse import sampling_retry_delay
 from .model_client import (
     AssistantMessage, AssistantPhase, AssistantTextDelta, AssistantTextReset, Completed,
     ModelClientSession, ModelContinuation, ModelResponseEnd, OutputItemDone, ResponseStatus,
@@ -128,21 +129,20 @@ async def run_sampling_request(
                 buffer_text=features.enabled(Feature.AFTER_COMPLETE_RESPONSE),
                 settle_response=settle_response,
             )
-        except ModelAPIError as error:
-            if not error.context_window_exceeded:
-                raise
-            if (
-                step.model_info.auto_compact_token_limit is None
-                or rejected_limit is not None or session.history_position() != history_position
-            ):
-                raise ContextBudgetError("the model rejected the available context as too large") from error
-            estimated_tokens = measure_request(request, client_session)
-            rejected_limit = max(1, estimated_tokens - max(64, estimated_tokens // 10))
-        except RetryableSamplingError:
-            if attempt == max_stream_retries:
+        except (ModelAPIError, RetryableSamplingError) as error:
+            if isinstance(error, ModelAPIError) and error.context_window_exceeded:
+                if (
+                    step.model_info.auto_compact_token_limit is None
+                    or rejected_limit is not None or session.history_position() != history_position
+                ):
+                    raise ContextBudgetError("the model rejected the available context as too large") from error
+                estimated_tokens = measure_request(request, client_session)
+                rejected_limit = max(1, estimated_tokens - max(64, estimated_tokens // 10))
+                continue
+            delay = sampling_retry_delay(error, attempt)
+            if delay is None or attempt == max_stream_retries:
                 raise
             # Reuse the step's router and rebuild only the transcript after draining.
-            delay = 0.2 * 2 ** min(attempt, 4)
             if interrupt is None:
                 await asyncio.sleep(delay)
             else:
@@ -167,7 +167,7 @@ async def try_run_sampling_request(
     buffer_text: bool,
     settle_response: ResponseSettlement | None,
 ) -> SamplingRequestResult:
-    """Commit complete items, then record all dispatched tool outputs in order."""
+    """Preserve confirmed text on disconnect and dispatch tools after completion."""
     in_flight: list[ToolWork] = []
     buffered: list[OutputItemDone] = []
     final_answer = None
@@ -240,7 +240,7 @@ async def try_run_sampling_request(
                     raise SamplingProtocolError("unexpected sampling event")
                 if accept(event):
                     buffered.append(event)
-        raise RetryableSamplingError("model stream closed before completion")
+        raise ModelAPIError("model stream closed before completion", kind="incomplete")
 
     try:
         try:
@@ -264,6 +264,14 @@ async def try_run_sampling_request(
             if completed is not None:
                 raise SamplingProtocolError("model stream failed after reporting completion") from error
             status = ResponseStatus.DISCONNECTED
+            raise
+        except ModelAPIError as error:
+            if not cancellation_token.is_set() and (error.stream_interrupted or error.kind == "output_limit"):
+                if error.stream_interrupted:
+                    status = ResponseStatus.DISCONNECTED
+                for event in buffered:
+                    if isinstance(event.item, AssistantMessage):
+                        commit(event)
             raise
 
         if completed is not None:

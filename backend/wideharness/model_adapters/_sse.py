@@ -1,5 +1,6 @@
 """Native JSON and SSE transport shared by the model adapters."""
 
+import asyncio
 import json
 import re
 import socket
@@ -7,12 +8,20 @@ import ssl
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from time import monotonic_ns
 from typing import Any, Never
 
 import httpx
 
+from ..model_client import RetryableSamplingError
+
 JsonObject = dict[str, Any]
+
+_SSE_PROGRESS_TIMEOUT = 600.0
+_SSE_HEARTBEAT_TYPES = frozenset({"ping", "heartbeat", "keepalive", "keep-alive"})
 
 
 @dataclass(slots=True)
@@ -62,6 +71,10 @@ class NativeEvent:
         kind = self.data.get("type") if self.data is not None else None
         return kind if isinstance(kind, str) else self.event
 
+    @property
+    def is_heartbeat(self) -> bool:
+        return self.data is not None and self.data.get("error") is None and self.type in _SSE_HEARTBEAT_TYPES
+
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> JsonObject:
     value: JsonObject = {}
@@ -88,6 +101,7 @@ class ModelAPIError(RuntimeError):
         validation_issues: tuple[tuple[str, str, str], ...] = (),
         kind: str = "invalid_response", request_id: str | None = None,
         body: JsonObject | None = None, outcome_unknown: bool = False, retryable_before_send: bool = False,
+        retry_after: float | None = None,
     ):
         super().__init__(message)
         self.code = code
@@ -99,6 +113,11 @@ class ModelAPIError(RuntimeError):
         self.body = body
         self.outcome_unknown = outcome_unknown or kind == "incomplete"
         self.retryable_before_send = retryable_before_send
+        self.retry_after = retry_after
+
+    @property
+    def stream_interrupted(self) -> bool:
+        return self.outcome_unknown and self.kind in ("transport", "incomplete")
 
     @property
     def context_window_exceeded(self) -> bool:
@@ -110,8 +129,34 @@ class ModelAPIError(RuntimeError):
         return message.startswith(("prompt is too long:", "the input token count ")) and "token" in message
 
 
+def sampling_retry_delay(error: ModelAPIError | RetryableSamplingError, attempt: int) -> float | None:
+    backoff = 0.2 * 2 ** min(attempt, 4)
+    if isinstance(error, RetryableSamplingError):
+        return backoff
+    if error.retry_after is not None:
+        return max(backoff, error.retry_after)
+    return None
+
+
+def _retry_after(value: str | None) -> float | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        seconds = float(value)
+        return seconds if isfinite(seconds) else None
+    try:
+        deadline = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=UTC)
+    return max(0.0, (deadline - datetime.now(UTC)).total_seconds())
+
+
 def api_error(
     event: JsonObject, *, status: int | None = None, request_id: str | None = None,
+    retry_after: float | None = None,
 ) -> ModelAPIError:
     data = event.get("error", event)
     if not isinstance(data, dict):
@@ -139,6 +184,7 @@ def api_error(
         validation_issues=tuple(issues), kind="http" if status is not None else "stream",
         request_id=request_id, body=event,
         outcome_unknown=status is not None and (status == 408 or status >= 500),
+        retry_after=retry_after,
     )
 
 
@@ -191,7 +237,11 @@ async def _open_response(
                     body = await _error_body(response)
                 except (httpx.TransportError, httpx.DecodingError):
                     body = {}
-                raise api_error(body, status=response.status_code, request_id=_request_id(response))
+                status = response.status_code
+                raise api_error(
+                    body, status=status, request_id=_request_id(response),
+                    retry_after=_retry_after(response.headers.get("Retry-After")) if status == 503 else None,
+                )
             yield response
         finally:
             await response.aclose()
@@ -201,6 +251,7 @@ async def _open_response(
         )
         raise ModelAPIError(
             f"model transport interrupted ({type(error).__name__})", kind="transport",
+            code="read_timeout" if isinstance(error, httpx.ReadTimeout) else None,
             request_id=_request_id(response) if response is not None else None,
             outcome_unknown=not before_send,
             retryable_before_send=before_send and _transient_connect_failure(error),
@@ -266,32 +317,44 @@ async def stream_events(
             mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if mime != "text/event-stream":
                 raise ModelAPIError("model endpoint did not return an SSE stream", request_id=request_id)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _SSE_PROGRESS_TIMEOUT
             data_lines: list[str] = []
             name = ""
             event_id = None
             first_line = True
             async with aclosing(_sse_lines(response, timing)) as lines:
-                async for raw in lines:
-                    line = raw.decode("utf-8-sig" if first_line else "utf-8")
-                    first_line = False
-                    if not line:
-                        if data_lines:
-                            data = "\n".join(data_lines)
-                            data_lines.clear()
-                            event = None if data == "[DONE]" else load_json(data)
-                            if not isinstance(event, dict) and data != "[DONE]":
-                                raise ValueError("expected JSON object")
-                            yield NativeEvent(name or "message", event_id, request_id, event)
-                        name = ""
-                        continue
-                    field_name, _, value = line.partition(":")
-                    value = value.removeprefix(" ")
-                    if field_name == "data":
-                        data_lines.append(value)
-                    elif field_name == "event":
-                        name = value
-                    elif field_name == "id" and "\x00" not in value:
-                        event_id = value
+                while True:
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    async with asyncio.timeout_at(deadline):
+                        async for raw in lines:
+                            line = raw.decode("utf-8-sig" if first_line else "utf-8")
+                            first_line = False
+                            if not line:
+                                event_name, name = name or "message", ""
+                                if not data_lines:
+                                    continue
+                                data = "\n".join(data_lines)
+                                data_lines.clear()
+                                event = None if data == "[DONE]" else load_json(data)
+                                if not isinstance(event, dict) and data != "[DONE]":
+                                    raise ValueError("expected JSON object")
+                                frame = NativeEvent(event_name, event_id, request_id, event)
+                                break
+                            field_name, _, value = line.partition(":")
+                            value = value.removeprefix(" ")
+                            if field_name == "data":
+                                data_lines.append(value)
+                            elif field_name == "event":
+                                name = value
+                            elif field_name == "id" and "\x00" not in value:
+                                event_id = value
+                        else:
+                            break
+                    yield frame
+                    if not frame.is_heartbeat:
+                        deadline = loop.time() + _SSE_PROGRESS_TIMEOUT
             if data_lines:
                 raise ModelAPIError("model stream ended inside an SSE event", kind="incomplete", request_id=request_id)
             if require_framed_eof and response.http_version.startswith("HTTP/1.") and not (
@@ -299,6 +362,11 @@ async def stream_events(
                 or response.headers.get("transfer-encoding", "").lower().strip() == "chunked"
             ):
                 raise ModelAPIError("model stream ended without a verifiable HTTP boundary", kind="incomplete", request_id=request_id)
+        except TimeoutError as error:
+            raise ModelAPIError(
+                "model stream timed out waiting for a model event", code="sse_progress_timeout",
+                kind="transport", request_id=request_id, outcome_unknown=True,
+            ) from error
         except (UnicodeError, ValueError) as error:
             raise ModelAPIError("invalid JSON or UTF-8 in model stream", request_id=request_id) from error
 
@@ -312,6 +380,8 @@ async def stream_sse(
         client, "POST", url, headers, payload, params, require_framed_eof=require_framed_eof, timing=timing,
     )) as events:
         async for frame in events:
+            if frame.is_heartbeat:
+                continue
             event = frame.data
             if event is not None and frame.event != "message" and "type" not in event:
                 event["type"] = frame.event

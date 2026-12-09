@@ -640,8 +640,12 @@ internal class FrontendState(
     }
 
     fun retryMessages(id: String) {
-        backendErrors.remove(id)
+        dismissBackendError(id)
         scope.launch { loadMessages(id) }
+    }
+
+    fun dismissBackendError(id: String) {
+        backendErrors.remove(id)
     }
 
     private suspend fun confirmTurn(id: String, turnId: String): TermuxTurnEvent? {
@@ -674,13 +678,13 @@ internal class FrontendState(
         if (isBackendTurnActive(id)) return@changeConversation
         val turnId = unconfirmedTurns[id] ?: return@changeConversation
         val conversation = conversations.firstOrNull { it.id == id } ?: return@changeConversation
-        backendErrors.remove(id)
         confirmTurn(id, turnId)
         loadStoredMessages(id, recovery = conversation)
     }
 
     private fun TermuxTurnEvent.Failed.description(): String = when {
         outcomeUnknown -> "模型请求结果未知 ($error)"
+        code == "max_output_tokens" -> "模型达到输出上限，回复已截断"
         error == "image_input" -> reason ?: "无法读取聊天图片"
         else -> error
     }
@@ -720,7 +724,11 @@ internal class FrontendState(
             val warning = row["recovery_warning"] as? JsonObject
             if (warning?.string("code") == "pending_input_conflict") {
                 val ids = (warning["message_ids"] as? JsonArray).orEmpty().joinToString { it.jsonPrimitive.content }
-                backendErrors[id] = listOfNotNull(backendErrors[id], "历史追加消息 ID 冲突，无法恢复：$ids").joinToString("\n")
+                val detail = "历史追加消息 ID 冲突，无法恢复：$ids"
+                val previous = backendErrors[id]
+                if (previous?.lineSequence()?.contains(detail) != true) {
+                    backendErrors[id] = listOfNotNull(previous, detail).joinToString("\n")
+                }
             } else if (next != null) {
                 finishMessage()
                 header = next

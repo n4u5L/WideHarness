@@ -6,7 +6,7 @@ from contextlib import aclosing
 from hashlib import sha256
 from uuid import uuid4
 
-from ..model_client import AssistantMessage, Completed, SamplingEvent, SamplingRequest
+from ..model_client import AssistantMessage, AssistantTextDelta, Completed, OutputItemDone, SamplingEvent, SamplingRequest
 from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
@@ -182,6 +182,7 @@ class GeminiAdapter(ModelAdapter):
         has_calls = False
         finished = False
         usage: JsonObject = {}
+        pending: list[OutputItemDone] = []
         async for event in events:
             if event is None:
                 raise ModelAPIError("unexpected [DONE] sentinel in Gemini stream")
@@ -214,27 +215,35 @@ class GeminiAdapter(ModelAdapter):
                             source = f"{response_id or message_id}:{position}"
                             call_id = "gemini_" + sha256(source.encode()).hexdigest()[:40]
                         timing.output()
-                        yield self.call(
+                        pending.append(self.call(
                             request, tools, part, name=call.get("name"), call_id=call_id,
                             arguments=json_text(args),
-                        )
+                        ))
                         has_calls = True
                     elif part.get("thought") is not True and isinstance(part.get("text"), str) and part["text"]:
                         timing.output()
                         if timing.first_text_ns is None and part["text"].strip():
                             timing.text(timing.received_ns)
-                        yield self.text(request, part, part["text"], message_id=message_id)
+                        pending.append(self.text(request, part, part["text"], message_id=message_id))
+                        yield AssistantTextDelta(message_id, part["text"])
                     else:
                         if any(value for key, value in part.items() if key not in ("text", "thoughtSignature")):
                             timing.covered = False
-                        yield self.opaque(request, part)
+                        pending.append(self.opaque(request, part))
                 if reason not in (None, "FINISH_REASON_UNSPECIFIED"):
-                    if reason != "STOP":
+                    if reason not in ("STOP", "MAX_TOKENS"):
                         raise ModelAPIError(f"Gemini stopped with {reason}")
+                    for item in pending:
+                        yield item
+                    pending.clear()
+                    if reason == "MAX_TOKENS":
+                        raise ModelAPIError("Gemini reached its output limit", kind="output_limit", code="max_output_tokens")
                     if not finished and timing.first_output_ns is not None:
                         timing.output()
                     finished = True
         if finished:
+            for item in pending:
+                yield item
             output_tokens = usage.get("candidatesTokenCount")
             thought_tokens = usage.get("thoughtsTokenCount", 0)
             usage["outputTokenCount"] = (
