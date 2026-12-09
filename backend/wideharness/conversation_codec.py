@@ -94,6 +94,7 @@ def encode_item(item: ConversationItem) -> tuple[str, dict[str, Any]]:
                 "end_turn": item.end_turn, "usage": asdict(item.usage) if item.usage else None,
                 "continuation_state": _encode_state(item.continuation_state),
                 "first_text_ns": item.first_text_ns, "output_window_ns": item.output_window_ns,
+                "timed_output_tokens": item.timed_output_tokens,
                 "has_text": item.has_text,
             }
         case ToolCall() | ToolOutput():

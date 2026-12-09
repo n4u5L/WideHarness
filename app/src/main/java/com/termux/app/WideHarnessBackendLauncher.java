@@ -7,6 +7,7 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.util.AtomicFile;
+import android.util.Log;
 
 import com.termux.BuildConfig;
 import com.termux.shared.termux.TermuxConstants;
@@ -95,9 +96,10 @@ final class WideHarnessBackendLauncher {
                 runtime = Files.createTempDirectory(root.toPath(), RUNTIME).toFile();
                 try {
                     unpack(context.getAssets(), manifest, runtime);
+                    makeRuntimeReadOnly(runtime);
                     requireSuccess(runtimeCommand(context, runtime, manifest, "-m", "wideharness._runtime_check"));
                     writeActive(active, version, runtime.getName());
-                } catch (IOException | JSONException | ErrnoException error) {
+                } catch (IOException | JSONException | ErrnoException | UncheckedIOException error) {
                     discard(runtime);
                     throw error;
                 }
@@ -167,7 +169,7 @@ final class WideHarnessBackendLauncher {
     }
 
     private static void unpack(AssetManager assets, JSONObject manifest, File root)
-        throws IOException, JSONException, ErrnoException {
+        throws IOException, JSONException {
         JSONObject files = manifest.getJSONObject("files");
         Set<String> extracted = new HashSet<>();
         MessageDigest archiveDigest = sha256();
@@ -194,7 +196,18 @@ final class WideHarnessBackendLauncher {
         if (extracted.size() != files.length() || !matches(archiveDigest, manifest.getString("sha256"))) {
             throw new IOException("后端制品缺件或摘要不匹配");
         }
-        Os.chmod(runtimeFile(root, "python").getPath(), 0700);
+    }
+
+    private static void makeRuntimeReadOnly(File root) throws IOException, ErrnoException {
+        Path python = runtimeFile(root, "python").toPath();
+        try (Stream<Path> paths = Files.walk(root.toPath())) {
+            Iterator<Path> iterator = paths.iterator();
+            while (iterator.hasNext()) {
+                Path path = iterator.next();
+                boolean executable = path.equals(python) || Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS);
+                Os.chmod(path.toString(), executable ? 0500 : 0400);
+            }
+        }
     }
 
     private static void validateRuntime(File root, JSONObject files) throws IOException, JSONException {
@@ -361,6 +374,17 @@ final class WideHarnessBackendLauncher {
     }
 
     private static void discard(File directory) {
+        if (Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            try (Stream<Path> paths = Files.walk(directory.toPath())) {
+                Iterator<Path> directories = paths.filter(path -> Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS))
+                    .iterator();
+                while (directories.hasNext()) {
+                    Os.chmod(directories.next().toString(), 0700);
+                }
+            } catch (IOException | ErrnoException | UncheckedIOException error) {
+                Log.w("WideHarnessBackend", "Could not make the inactive runtime writable for deletion", error);
+            }
+        }
         com.termux.shared.file.FileUtils.deleteFile("inactive WideHarness runtime", directory.getPath(), true);
     }
 }

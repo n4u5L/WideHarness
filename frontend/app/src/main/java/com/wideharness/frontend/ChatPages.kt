@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -48,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,6 +63,7 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.launch
+import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.ui.UIMessage
@@ -92,19 +93,22 @@ import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.MessageNode
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
-import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.pages.chat.MeshGradientBackground
 import me.rerere.rikkahub.ui.pages.quickstart.QuickStartHeroCard
 
 @Composable
 internal fun ChatPage(state: FrontendState, navigation: Navigation) {
+    val conversationId by navigation.conversationId.collectAsState()
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 840.dp
-        val content: @Composable () -> Unit = { ChatContent(state, navigation, if (wide) null else ({ scope.launch { drawer.open() }; Unit })) }
+        val openDrawer: (() -> Unit)? = if (wide) null else ({ scope.launch { drawer.open() } })
+        val content: @Composable () -> Unit = {
+            key(conversationId) { ChatContent(state, navigation, conversationId, openDrawer) }
+        }
         val drawerContent: @Composable () -> Unit = {
-            ChatDrawer(state, navigation) { scope.launch { drawer.close() } }
+            ChatDrawer(state, navigation, conversationId) { scope.launch { drawer.close() } }
         }
         if (wide) {
             PermanentNavigationDrawer(
@@ -122,8 +126,7 @@ internal fun ChatPage(state: FrontendState, navigation: Navigation) {
 }
 
 @Composable
-private fun ChatDrawer(state: FrontendState, navigation: Navigation, close: () -> Unit) {
-    val currentId by navigation.conversationId.collectAsState()
+private fun ChatDrawer(state: FrontendState, navigation: Navigation, currentId: String, close: () -> Unit) {
     val shortcuts: List<Pair<Destination, ImageVector>> = listOf(
         Destination.Workspaces to HugeIcons.Codesandbox,
         Destination.History to HugeIcons.TransactionHistory,
@@ -132,32 +135,44 @@ private fun ChatDrawer(state: FrontendState, navigation: Navigation, close: () -
     )
     val labels = shortcuts.map { it.first.label() }
     val newChat = Destination.Chat.label()
+    val drafts = state.draftConversations
+    val draftIds = drafts.mapTo(hashSetOf()) { it.id }
+    val recent = (drafts + state.conversations).sortedByDescending { it.pinned }
     Column(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         LazyColumn(modifier = Modifier.weight(1f), contentPadding = PaddingValues(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("WideHarness", Modifier.weight(1f), style = MaterialTheme.typography.titleLargeEmphasized)
-                IconButton(onClick = { close(); navigation.open(Destination.MessageSearch) }) {
-                    Icon(HugeIcons.Search01, "搜索消息")
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("WideHarness", Modifier.weight(1f), style = MaterialTheme.typography.titleLargeEmphasized)
+                    IconButton(onClick = { close(); navigation.open(Destination.MessageSearch) }) {
+                        Icon(HugeIcons.Search01, "搜索消息")
+                    }
                 }
             }
-        }
-        item {
-            FilledTonalButton(onClick = { close(); navigation.chat(Uuid.random().toString()) }, modifier = Modifier.fillMaxWidth()) {
-                Icon(HugeIcons.MessageAdd01, null)
-                Text(newChat, Modifier.padding(start = 8.dp))
+            item {
+                FilledTonalButton(onClick = { close(); navigation.chat(Uuid.random().toString()) }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(HugeIcons.MessageAdd01, null)
+                    Text(newChat, Modifier.padding(start = 8.dp))
+                }
             }
-        }
-        items(shortcuts.size) { index ->
-            val (destination, glyph) = shortcuts[index]
-            NavigationDrawerItem(label = { Text(labels[index]) }, selected = false,
-                icon = { Icon(glyph, null) }, onClick = { close(); navigation.open(destination) })
-        }
-        if (state.conversations.isNotEmpty()) item { Text("最近对话", style = MaterialTheme.typography.labelLarge) }
-        items(state.conversations.sortedByDescending { it.pinned }, key = { it.id }) { conversation ->
-            NavigationDrawerItem(label = { Text(conversation.title.ifBlank { newChat }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                selected = conversation.id == currentId, onClick = { close(); navigation.chat(conversation.id) })
-        }
+            items(shortcuts.size) { index ->
+                val (destination, glyph) = shortcuts[index]
+                NavigationDrawerItem(label = { Text(labels[index]) }, selected = false,
+                    icon = { Icon(glyph, null) }, onClick = { close(); navigation.open(destination) })
+            }
+            if (recent.isNotEmpty()) item { Text("最近对话", style = MaterialTheme.typography.labelLarge) }
+            items(recent, key = { it.id }) { conversation ->
+                val status = when {
+                    state.isBackendTurnActive(conversation.id) -> "生成中"
+                    conversation.id in draftIds -> "草稿"
+                    else -> null
+                }
+                NavigationDrawerItem(
+                    label = { Text(conversation.title.ifBlank { newChat }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    selected = conversation.id == currentId,
+                    badge = status?.let { { Text(it, style = MaterialTheme.typography.labelSmall) } },
+                    onClick = { close(); navigation.chat(conversation.id) },
+                )
+            }
         }
         AssistantPicker(state.assistant, state.assistants, emptyList(),
             onSelectAssistant = { state.selectAssistant(it); close(); navigation.chat(Uuid.random().toString()) },
@@ -168,27 +183,26 @@ private fun ChatDrawer(state: FrontendState, navigation: Navigation, close: () -
 }
 
 @Composable
-private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer: (() -> Unit)?) {
-    val conversationId by navigation.conversationId.collectAsState()
-    val draftWorkspaceId by navigation.draftWorkspaceId.collectAsState()
-    val conversation = state.conversation(conversationId, draftWorkspaceId)
+private fun ChatContent(state: FrontendState, navigation: Navigation, conversationId: String, openDrawer: (() -> Unit)?) {
+    val conversation = state.conversation(conversationId)
+    val chat = remember { state.chatUiState(conversationId) }
     val uiScope = rememberCoroutineScope()
-    val input = remember(conversation.id) { ChatInputState() }
+    val input = chat.input
     val haze = rememberHazeState()
-    val list = rememberLazyListState()
+    val list = chat.list
     val toaster = LocalToaster.current
     val shareTitle = Destination.ShareHandler.label()
     val newChat = Destination.Chat.label()
     var chatMenu by remember { mutableStateOf(false) }
     var editTitle by remember { mutableStateOf(false) }
     var moreInput by remember { mutableStateOf(false) }
-    val attachments = androidx.compose.runtime.key(conversation.id) {
-        rememberChatAttachmentPickerActions(input) { moreInput = false }
-    }
-    var showWorkspacePicker by remember(conversation.id) { mutableStateOf(false) }
-    var followBottom by remember(conversation.id) { mutableStateOf(true) }
-    var actionError by remember(conversation.id) { mutableStateOf<String?>(null) }
-    val model = state.modelProviders.flatMap { it.models }.firstOrNull { it.id == state.models.chatModelId }
+    val attachments = rememberChatAttachmentPickerActions(input) { moreInput = false }
+    var showWorkspacePicker by remember { mutableStateOf(false) }
+    var actionError by remember { mutableStateOf<String?>(null) }
+    val modelProviders = state.modelProviders
+    val modelsById = remember(modelProviders) { modelProviders.flatMap { it.models }.associateBy { it.id } }
+    val chatModelId = state.chatModelId(conversation)
+    val model = chatModelId?.let(modelsById::get)
     val workspace = state.workspaces.firstOrNull { it.id == conversation.workspaceId }
     val reasoningLevel = conversation.reasoningLevel ?: state.assistant.reasoningLevel
     val loading = state.isBackendTurnActive(conversation.id)
@@ -214,7 +228,8 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         val parts = input.getContents()
         val activeConfig = state.activeModelConfig(conversation.id)
         val config = if (messageId == null) {
-            val selected = activeConfig ?: state.backendModelConfig(reasoningLevel) ?: run {
+            val selectedModelId = state.chatModelId(state.conversation(conversation.id))
+            val selected = activeConfig ?: state.backendModelConfig(selectedModelId, reasoningLevel) ?: run {
                 actionError = "请在设置中启用服务商并选择受支持的聊天模型"
                 return
             }
@@ -236,7 +251,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                 return
             }
             state.appendBackendInput(conversation.id, UIMessage.user("").copy(parts = parts))
-            followBottom = true
+            chat.followBottom = true
             input.clearInput()
             return
         }
@@ -245,7 +260,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
             val title = conversation.title.ifBlank {
                 if (message.toText().isBlank()) "图片" else message.summaryAsText(36)
             }
-            followBottom = true
+            chat.followBottom = true
             state.startBackendTurn(conversation.copy(title = title, reasoningLevel = reasoningLevel), message, config)
         } else {
             conversation.messages.firstOrNull { it.id == messageId }?.let { message ->
@@ -255,17 +270,18 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
         input.clearInput()
     }
 
-    LaunchedEffect(conversation.id) {
-        if (conversation.messages.isNotEmpty()) list.requestScrollToItem(conversation.messages.size)
-        snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, canScrollForward) ->
-            if (scrolling || !canScrollForward) followBottom = !canScrollForward
+    if (messagesLoaded && messages.isNotEmpty()) {
+        LaunchedEffect(list) {
+            snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, canScrollForward) ->
+                if (scrolling || !canScrollForward) chat.followBottom = !canScrollForward
+            }
         }
-    }
-    LaunchedEffect(conversation.id, messages, state.display.enableAutoScroll, followBottom) {
-        if (state.display.enableAutoScroll && followBottom && !list.isScrollInProgress &&
-            messages.isNotEmpty()
-        ) {
-            list.requestScrollToItem(messages.size)
+        val autoFollow = state.display.enableAutoScroll && chat.followBottom && !list.isScrollInProgress
+        LaunchedEffect(list, messages, autoFollow) {
+            if (!chat.hasScrollPosition || autoFollow) {
+                list.requestScrollToItem(messages.size)
+                chat.hasScrollPosition = true
+            }
         }
     }
     Box(Modifier.fillMaxSize()) {
@@ -353,11 +369,11 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                         allowPastingTextAsFile = false,
                         quickMessages = state.quickMessages,
                         modelPicker = {
-                            ModelSelector(state.models.chatModelId, state.modelProviders, ModelType.CHAT, onlyIcon = true,
+                            ModelSelector(chatModelId, modelProviders, ModelType.CHAT, onlyIcon = true,
                                 onOpenProvider = { navigation.open(Destination.SettingProviderDetail, it.id) },
-                                onSelect = { selected -> state.updateModels { it.copy(chatModelId = selected.id) } })
+                                onSelect = { selected -> state.selectChatModel(conversation.id, selected.id) })
                         },
-                        reasoningLevel = state.backendModelConfig(reasoningLevel)?.reasoningLevel,
+                        reasoningLevel = state.backendModelConfig(chatModelId, reasoningLevel)?.reasoningLevel,
                         onReasoningLevelChange = { state.updateChatReasoningLevel(conversation.id, it) },
                         hazeState = haze,
                         onMoreClick = { moreInput = true },
@@ -397,7 +413,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
                                 node = MessageNode(listOf(message)),
                                 modifier = Modifier.padding(top = if (index == 0) 0.dp else 18.dp),
                                 loading = loading && lastMessage,
-                                model = model,
+                                model = message.snapshotModel() ?: message.modelId?.let { modelsById[it] ?: Model(id = it) },
                                 assistant = AssistantPresentation(state.assistant.name),
                                 lastMessage = lastMessage,
                                 onFork = {
@@ -485,7 +501,7 @@ private fun ChatContent(state: FrontendState, navigation: Navigation, openDrawer
             if (state.conversations.any { it.id == conversation.id }) {
                 state.moveConversation(conversation.id, workspaceId)
             } else {
-                navigation.draftWorkspaceId.value = workspaceId
+                navigation.setDraftWorkspace(workspaceId)
             }
         },
         onManage = { showWorkspacePicker = false; navigation.open(Destination.Workspaces) },

@@ -11,6 +11,7 @@ data class GenerationStats(
     val total: Counts? = null,
     @SerialName("first_text_ns") val firstTextNs: Long? = null,
     @SerialName("output_window_ns") val outputWindowNs: Long? = null,
+    @SerialName("timed_output_tokens") val timedOutputTokens: Long? = null,
 ) {
     @Serializable
     data class Counts(

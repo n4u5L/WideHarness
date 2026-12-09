@@ -269,8 +269,6 @@ class AnthropicMessagesAdapter(ModelAdapter):
                             yield AssistantTextDelta(message_id, text)
             elif kind == "message_delta":
                 delta = as_object(event.get("delta"), "Messages delta")
-                if stop_reason is None and delta.get("stop_reason") and timing.first_output_ns is not None:
-                    timing.output()
                 stop_reason = delta.get("stop_reason") or stop_reason
                 update = as_object(event.get("usage") or {}, "Messages usage")
                 final_output_usage |= "output_tokens" in update
@@ -293,9 +291,10 @@ class AnthropicMessagesAdapter(ModelAdapter):
                     )}, "input", "output",
                     cached=usage.get("cache_read_input_tokens"),
                 )
+                tokens, window = timing.output_rate_sample(output_tokens)
                 yield Completed(
                     end_turn=stop_reason not in ("tool_use", "pause_turn"), usage=counts,
                     continuation_state=self.capture_native(request, {"stop_reason": stop_reason}),
-                    first_text_ns=timing.first_text_delay(), output_window_ns=timing.output_window(bool(output_tokens)),
+                    first_text_ns=timing.first_text_delay(), output_window_ns=window, timed_output_tokens=tokens,
                 )
                 return

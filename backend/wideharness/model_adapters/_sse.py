@@ -47,9 +47,12 @@ class StreamTiming:
             return self.first_text_ns - self.sent_ns
         return None
 
-    def output_window(self, matched: bool) -> int | None:
+    def output_rate_sample(self, output_tokens: int | None) -> tuple[int | None, int | None]:
         start, end = self.first_output_ns, self.last_output_ns
-        return end - start if matched and self.covered and start is not None and end is not None and end > start else None
+        if not self.covered or output_tokens is None or output_tokens <= 1 or start is None or end is None or end <= start:
+            return None, None
+        # The first token starts the clock. SSE can batch tokens, so this is a client-side estimate.
+        return output_tokens - 1, end - start
 
 
 @dataclass(frozen=True, slots=True)

@@ -314,6 +314,7 @@ async def try_run_sampling_request(
                     usage=completed.usage if completed is not None else failed_usage,
                     first_text_ns=completed.first_text_ns if status is ResponseStatus.COMPLETED else None,
                     output_window_ns=completed.output_window_ns if status is ResponseStatus.COMPLETED else None,
+                    timed_output_tokens=completed.timed_output_tokens if status is ResponseStatus.COMPLETED else None,
                     has_text=has_text,
                 ),))
         except Exception:

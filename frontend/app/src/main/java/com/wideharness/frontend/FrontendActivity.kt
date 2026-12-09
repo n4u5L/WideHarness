@@ -93,7 +93,7 @@ internal sealed interface BackendStartup {
 
 internal class FrontendViewModel(application: Application, savedState: SavedStateHandle) : AndroidViewModel(application) {
     val runtime = FrontendRuntime.get(application).also { it.ensurePrepared() }
-    val navigation = Navigation(savedState)
+    val navigation = Navigation(savedState, runtime.state)
 }
 
 internal class FrontendRuntime private constructor(application: Application) {
@@ -141,12 +141,15 @@ internal class FrontendRuntime private constructor(application: Application) {
     }
 }
 
-internal class Navigation(private val savedState: SavedStateHandle) {
+internal class Navigation(private val savedState: SavedStateHandle, private val state: FrontendState) {
     private var stack by mutableStateOf(listOf(Screen(Destination.Chat)))
     val current: Screen get() = stack.last()
     val canGoBack: Boolean get() = stack.size > 1
     val conversationId = savedState.getMutableStateFlow("conversation", Uuid.random().toString())
-    val draftWorkspaceId = savedState.getMutableStateFlow<String?>("workspace", null)
+
+    init {
+        savedState.get<String>("workspace")?.let { state.chatUiState(conversationId.value).draftWorkspaceId = it }
+    }
 
     fun open(destination: Destination, itemId: String? = null) {
         val screen = Screen(destination, itemId)
@@ -158,9 +161,16 @@ internal class Navigation(private val savedState: SavedStateHandle) {
     }
 
     fun chat(id: String, workspaceId: String? = null) {
+        val chat = state.chatUiState(id)
+        if (workspaceId != null) chat.draftWorkspaceId = workspaceId
+        savedState["workspace"] = chat.draftWorkspaceId
         conversationId.value = id
-        draftWorkspaceId.value = workspaceId
         stack = listOf(Screen(Destination.Chat))
+    }
+
+    fun setDraftWorkspace(workspaceId: String?) {
+        state.chatUiState(conversationId.value).draftWorkspaceId = workspaceId
+        savedState["workspace"] = workspaceId
     }
 }
 

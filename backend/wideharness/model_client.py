@@ -117,6 +117,7 @@ class ModelResponseEnd:
     usage: SamplingUsage | None = None
     first_text_ns: int | None = None
     output_window_ns: int | None = None
+    timed_output_tokens: int | None = None
     has_text: bool | None = None
 
 
@@ -176,6 +177,7 @@ class Completed:
     usage: SamplingUsage | None = None
     first_text_ns: int | None = None
     output_window_ns: int | None = None
+    timed_output_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

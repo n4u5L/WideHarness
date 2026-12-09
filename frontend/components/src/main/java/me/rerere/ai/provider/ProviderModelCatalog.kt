@@ -6,10 +6,10 @@ import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import okhttp3.Call
 import okhttp3.Callback
@@ -73,15 +73,20 @@ class ProviderModelCatalog(private val client: Call.Factory = defaultClient) {
 
     private fun JsonObject.toModel(provider: ProviderSetting.ApiKey, scope: String): Model? {
         val isGoogle = provider is ProviderSetting.Google
-        val id = (if (isGoogle) text("name")?.substringAfter("models/") else text("id"))
+        val id = (if (isGoogle) text("name")?.removePrefix("models/") else text("id"))
             ?.takeIf { it.isNotBlank() } ?: return null
-        val methods = (get("supportedGenerationMethods") as? JsonArray)
-            .orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-        val type = when {
-            !isGoogle || "generateContent" in methods -> ModelType.CHAT
-            "embedContent" in methods -> ModelType.EMBEDDING
-            else -> return null
-        }
+        val type = if (isGoogle) {
+            when (val methods = get("supportedGenerationMethods")) {
+                // Some Gemini gateways omit capability metadata for otherwise usable models.
+                null, JsonNull -> ModelType.CHAT
+                is JsonArray -> when {
+                    JsonPrimitive("generateContent") in methods -> ModelType.CHAT
+                    JsonPrimitive("embedContent") in methods -> ModelType.EMBEDDING
+                    else -> return null
+                }
+                else -> return null
+            }
+        } else ModelType.CHAT
         val name = if (isGoogle) text("displayName") else text("display_name")
         val metadata = if (isGoogle) DiscoveredModelMetadata(
             scope = scope,
@@ -114,7 +119,7 @@ class ProviderModelCatalog(private val client: Call.Factory = defaultClient) {
     }
 
     private fun JsonObject.text(key: String): String? =
-        (get(key) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
 
     private fun JsonObject.positiveInt(key: String): Int? =
         (get(key) as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }

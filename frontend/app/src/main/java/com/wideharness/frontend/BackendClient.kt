@@ -29,6 +29,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.ModelCapabilities
+import me.rerere.ai.provider.ModelKey
 import me.rerere.ai.ui.UIMessage
 
 private const val MAX_FRAME = 16 * 1024 * 1024
@@ -47,6 +48,7 @@ internal data class BackendModelConfig(
     val apiKey: String,
     val baseUrl: String,
     val modelId: String,
+    val modelDisplayName: String = modelId,
     val reasoningLevel: ReasoningLevel? = null,
     val inputModalities: List<Modality> = listOf(Modality.TEXT),
     val contextWindowTokens: Int? = null,
@@ -54,7 +56,9 @@ internal data class BackendModelConfig(
     val maxOutputTokens: Int? = null,
     val capabilities: ModelCapabilities = ModelCapabilities(),
     val headers: Map<String, String> = emptyMap(),
-)
+) {
+    val modelKey get() = ModelKey(connectionId, modelId)
+}
 
 internal class BackendRequestRejected(message: String) : IllegalStateException(message)
 
@@ -116,6 +120,8 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
                 if (config.apiKey.isNotEmpty()) put("api_key", config.apiKey)
                 if (config.baseUrl.isNotEmpty()) put("base_url", config.baseUrl)
                 put("model_id", config.modelId)
+                put("model_display_name", config.modelDisplayName)
+                conversation.selectedModelId?.let { put("chat_model_selection", it.toWireSelection()) }
                 config.reasoningLevel?.let { put("reasoning_level", it.effort) }
                 put("input_modalities", JsonArray(config.inputModalities.map { JsonPrimitive(it.name.lowercase()) }))
                 config.contextWindowTokens?.let { put("context_window_tokens", it) }
@@ -206,11 +212,12 @@ internal class BackendClient(private val startWorker: (Boolean) -> Process, priv
         })
     }
 
-    suspend fun updateConversation(conversation: Conversation) {
+    suspend fun updateConversation(conversation: Conversation, modelSelection: ModelKey? = null) {
         conversationRequest("update_conversation", conversation.id, fields = {
             put("title", conversation.title)
             put("pinned", conversation.pinned)
             conversation.reasoningLevel?.let { put("reasoning_level", it.name) }
+            modelSelection?.let { put("model_selection", it.toWireSelection()) }
         })
     }
 
@@ -440,4 +447,16 @@ private class PipeWorker(private val process: Process) {
 }
 
 internal fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)?.contentOrNull
+
+private fun ModelKey.toWireSelection(): JsonObject = buildJsonObject {
+    put("connection_id", connectionId)
+    put("model_id", modelId)
+}
+
+internal fun JsonObject.modelKey(field: String): ModelKey? {
+    val selection = get(field) as? JsonObject ?: return null
+    val connectionId = selection.string("connection_id")?.takeIf { it.isNotBlank() } ?: return null
+    val modelId = selection.string("model_id")?.takeIf { it.isNotBlank() } ?: return null
+    return ModelKey(connectionId, modelId)
+}
 

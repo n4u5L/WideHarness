@@ -1,6 +1,7 @@
 package com.wideharness.frontend
 
 import android.content.SharedPreferences
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -29,15 +30,18 @@ import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.GenerationStats
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.ModelKey
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.provider.ModelProvider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.modelApiKey
 import me.rerere.ai.provider.modelMetadataScope
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.ui.components.ai.AssistantPickerItem
+import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.settings.DefaultModels
 import me.rerere.rikkahub.ui.settings.PromptPreferences
 import me.rerere.rikkahub.ui.settings.ThemePickerState
@@ -52,9 +56,19 @@ internal data class Conversation(
     val favoriteMessageIds: Set<String> = emptySet(),
     val preview: String? = null,
     val workspaceId: String? = null,
+    val selectedModelId: ModelKey? = null,
 )
 
 internal data class Workspace(val id: String, val name: String)
+
+internal class ChatUiState {
+    val input = ChatInputState()
+    val list = LazyListState()
+    var followBottom by mutableStateOf(true)
+    var hasScrollPosition = false
+    var draftWorkspaceId by mutableStateOf<String?>(null)
+    var draftModelId by mutableStateOf<ModelKey?>(null)
+}
 
 internal enum class UserMessageDelivery {
     Submitting, Queued, Unconfirmed, Rejected,
@@ -164,6 +178,7 @@ internal class FrontendState(
 
     val conversations = mutableStateListOf<Conversation>()
     val workspaces = mutableStateListOf<Workspace>()
+    private val chatUiStates = mutableStateMapOf<String, ChatUiState>()
     private val loadedMessages = mutableStateMapOf<String, Boolean>()
     private val conversationLock = Mutex()
     private val pendingInputLock = Mutex()
@@ -214,11 +229,39 @@ internal class FrontendState(
         }
     }
 
-    fun conversation(id: String, draftWorkspaceId: String? = null): Conversation =
+    fun chatUiState(id: String): ChatUiState = chatUiStates.getOrPut(id, ::ChatUiState)
+
+    fun conversation(id: String): Conversation =
         conversations.firstOrNull { it.id == id }
-            ?: Conversation(id = id, workspaceId = draftWorkspaceId?.takeIf { workspaceId ->
-                workspaces.any { it.id == workspaceId }
-            })
+            ?: Conversation(
+                id = id,
+                workspaceId = chatUiStates[id]?.draftWorkspaceId?.takeIf { workspaceId -> workspaces.any { it.id == workspaceId } },
+                selectedModelId = chatUiStates[id]?.draftModelId,
+            )
+
+    val draftConversations: List<Conversation>
+        get() {
+            val savedIds = conversations.mapTo(hashSetOf()) { it.id }
+            val pending = pendingInputs.values.associate { it.conversationId to it.outgoing.message }
+            return chatUiStates.mapNotNull { (id, chat) ->
+                if (id in savedIds) return@mapNotNull null
+                val unsent = failedForegroundInputs[id] ?: pending[id]
+                if (chat.input.isEmpty() && unsent == null && !isBackendTurnActive(id)) return@mapNotNull null
+                val title = chat.input.textContent.text.toString().trim().ifBlank { unsent?.toText()?.trim().orEmpty() }
+                Conversation(id = id, title = title.take(60))
+            }
+        }
+
+    fun chatModelId(conversation: Conversation): ModelKey? = conversation.selectedModelId ?: models.chatModelId
+
+    fun selectChatModel(id: String, modelId: ModelKey) = changeConversation(id) {
+        val conversation = conversations.firstOrNull { it.id == id }
+        if (conversation == null) {
+            chatUiState(id).draftModelId = modelId
+        } else if (conversation.selectedModelId != modelId) {
+            saveConversationMetadata(conversation, modelSelection = modelId)
+        }
+    }
     val assistant: AssistantPickerItem
         get() = settings.assistants.firstOrNull { it.id == settings.assistantId } ?: settings.assistants.first()
     val modelProviders: List<ModelProvider>
@@ -306,8 +349,11 @@ internal class FrontendState(
         }
     }
 
-    fun backendModelConfig(reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO): BackendModelConfig? {
-        val modelKey = models.chatModelId ?: return null
+    fun backendModelConfig(
+        modelKey: ModelKey? = models.chatModelId,
+        reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
+    ): BackendModelConfig? {
+        if (modelKey == null) return null
         val provider = providers.firstOrNull { it.enabled && it.id.toString() == modelKey.connectionId } ?: return null
         if (modelKey.modelId.isBlank()) return null
         val model = provider.models.firstOrNull { it.id == modelKey } ?: return null
@@ -330,6 +376,7 @@ internal class FrontendState(
             apiKey = apiKeyProvider.modelApiKey(),
             baseUrl = apiKeyProvider.baseUrl.trim(),
             modelId = modelKey.modelId,
+            modelDisplayName = model.displayName.ifBlank { modelKey.modelId },
             reasoningLevel = reasoningLevel.takeIf { reasoning },
             inputModalities = model.inputModalities,
             contextWindowTokens = model.contextLength?.takeIf { it > 0 },
@@ -381,6 +428,7 @@ internal class FrontendState(
         generation.retain(turn.id)
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var awaitingAdmission = false
+            var recoveryConversation = conversation
             fun releaseAdmissionLock() {
                 if (awaitingAdmission) {
                     awaitingAdmission = false
@@ -403,15 +451,19 @@ internal class FrontendState(
                 awaitingAdmission = true
                 val cached = conversations.firstOrNull { it.id == conversationId }
                 if (turn.deleted || (stored && cached == null)) return@launch
-                val currentConversation = cached ?: conversation
-                val workspaceId = currentConversation.workspaceId?.takeIf { id -> workspaces.any { it.id == id } }
-                val submission = conversation.copy(workspaceId = workspaceId)
+                val currentConversation = cached ?: conversation(conversationId)
+                val submission = conversation.copy(
+                    workspaceId = currentConversation.workspaceId,
+                    selectedModelId = currentConversation.selectedModelId ?: config.modelKey,
+                )
+                recoveryConversation = submission
                 val missedEvents = backendClient.streamTurn(
                     config, submission, turn.id, message, onSubmitted = { input ->
                         val latest = conversations.firstOrNull { it.id == conversationId } ?: submission
                         cacheConversation(latest.copy(
                             title = latest.title.ifBlank { conversation.title },
                             reasoningLevel = conversation.reasoningLevel,
+                            selectedModelId = submission.selectedModelId,
                             messages = if (latest.messages.any { it.id == message.id }) {
                                 latest.messages
                             } else {
@@ -435,7 +487,7 @@ internal class FrontendState(
             } catch (error: Exception) {
                 updateInputDelivery(message.id, UserMessageDelivery.Unconfirmed)
                 turn.assistant.clearDrafts()
-                updateAssistantReply(conversationId, turn.assistant)
+                updateAssistantReply(conversationId, turn)
                 backendConnected = false
                 if (!turn.deleted) backendErrors[conversationId] = error.message ?: "无法连接后端"
                 turn.needsRecovery = true
@@ -454,8 +506,8 @@ internal class FrontendState(
                                     needsHistory = !turn.admitted || turn.needsRecovery
                                 }
                             }
-                            if (needsHistory) loadStoredMessages(conversationId, recovery = conversation)
-                            reconcileInputDelivery(conversationId, recovery = conversation)
+                            if (needsHistory) loadStoredMessages(conversationId, recovery = recoveryConversation)
+                            reconcileInputDelivery(conversationId, recovery = recoveryConversation)
                         }
                     }
                 } catch (error: CancellationException) {
@@ -589,7 +641,7 @@ internal class FrontendState(
                 val draft = turn.assistant
                 if (stats.revision > (draft.stats?.revision ?: 0)) {
                     draft.stats = stats
-                    updateAssistantReply(conversationId, draft)
+                    updateAssistantReply(conversationId, turn)
                 }
             } else {
                 val conversation = conversations.firstOrNull { it.id == conversationId } ?: return
@@ -645,20 +697,27 @@ internal class FrontendState(
             }
             is TermuxTurnEvent.ResponseEnd, is TermuxTurnEvent.CleanupFinished -> Unit
         }
-        updateAssistantReply(conversationId, draft)
+        updateAssistantReply(conversationId, turn)
     }
 
-    private fun updateAssistantReply(conversationId: String, turn: AssistantDraft) {
+    private fun updateAssistantReply(conversationId: String, turn: BackendTurn) {
+        val draft = turn.assistant
         val conversation = conversations.firstOrNull { it.id == conversationId } ?: return
-        val index = conversation.messages.indexOfLast { it.id == turn.id }
+        val index = conversation.messages.indexOfLast { it.id == draft.id }
         val existing = conversation.messages.getOrNull(index)
-        val parts = turn.visibleParts()
+        val parts = draft.visibleParts()
         val currentStats = existing?.generationStats
-        val stats = turn.stats?.takeIf { it.revision > (currentStats?.revision ?: 0) } ?: currentStats
+        val stats = draft.stats?.takeIf { it.revision > (currentStats?.revision ?: 0) } ?: currentStats
         if ((existing == null && parts.isEmpty()) || (parts == existing?.parts && stats == currentStats)) return
         val messages = conversation.messages.toMutableList().apply {
             if (existing == null) {
-                add(UIMessage.assistant("").copy(id = turn.id, parts = parts, generationStats = stats))
+                add(UIMessage.assistant("").copy(
+                    id = draft.id,
+                    parts = parts,
+                    generationStats = stats,
+                    modelId = turn.config.modelKey,
+                    modelSnapshot = ModelSnapshot(turn.config.modelId, turn.config.modelDisplayName),
+                ))
             } else if (parts.isEmpty()) {
                 removeAt(index)
             } else {
@@ -694,6 +753,7 @@ internal class FrontendState(
                 reasoningLevel = ReasoningLevel.entries.firstOrNull { it.name == row.string("reasoning_level") },
                 preview = row.string("preview"),
                 workspaceId = row.string("workspace_id"),
+                selectedModelId = row.modelKey("model_selection"),
             )
         }
         workspaces.clear()
@@ -802,7 +862,15 @@ internal class FrontendState(
                 }
                 generated.copy(id = messageId, createdAt = LocalDateTime.parse(requireNotNull(row.string("created_at"))))
             }
-            messages.add(message.copy(generationStats = stats ?: turn?.let { GenerationStats() }))
+            val modelId = message.modelId ?: row.modelKey("model_selection")
+            val modelSnapshot = message.modelSnapshot ?: modelId?.let { key ->
+                row.string("model_display_name")?.takeIf { it.isNotBlank() }?.let { ModelSnapshot(key.modelId, it) }
+            }
+            messages.add(message.copy(
+                generationStats = stats ?: turn?.let { GenerationStats() },
+                modelId = modelId,
+                modelSnapshot = modelSnapshot,
+            ))
             if (row.string("favorite") == "1") favorites.add(messageId)
         }
 
@@ -902,10 +970,18 @@ internal class FrontendState(
 
     fun updateConversation(id: String, transform: (Conversation) -> Conversation) = changeConversation(id) {
         val conversation = conversations.firstOrNull { it.id == id } ?: return@changeConversation
-        val updated = transform(conversation)
-        backendClient.updateConversation(updated)
-        conversations.firstOrNull { it.id == id }?.let { latest ->
-            cacheConversation(latest.copy(title = updated.title, pinned = updated.pinned, reasoningLevel = updated.reasoningLevel))
+        saveConversationMetadata(transform(conversation))
+    }
+
+    private suspend fun saveConversationMetadata(updated: Conversation, modelSelection: ModelKey? = null) {
+        backendClient.updateConversation(updated, modelSelection)
+        conversations.firstOrNull { it.id == updated.id }?.let { latest ->
+            cacheConversation(latest.copy(
+                title = updated.title,
+                pinned = updated.pinned,
+                reasoningLevel = updated.reasoningLevel,
+                selectedModelId = modelSelection ?: latest.selectedModelId,
+            ))
         }
     }
 
@@ -943,6 +1019,7 @@ internal class FrontendState(
             backendClient.deleteConversation(id)
             activeTurns[id]?.deleted = true
             conversations.removeAll { it.id == id }
+            chatUiStates.remove(id)
             loadedMessages.remove(id)
             backendErrors.remove(id)
             failedForegroundInputs.remove(id)

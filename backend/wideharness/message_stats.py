@@ -16,6 +16,7 @@ class MessageStats:
     last: SamplingUsage | None = None
     total: SamplingUsage | None = None
     output_window_ns: int | None = None
+    timed_output_tokens: int | None = None
     first_text_ns: int | None = None
     has_text: bool = False
 
@@ -37,12 +38,10 @@ class MessageStats:
         else:
             self.total = None
         window = result.output_window_ns
-        if usage is None or not usage.output_tokens or window is None or window <= 0:
-            self.output_window_ns = None
-        elif self.steps == 1:
-            self.output_window_ns = window
-        elif self.output_window_ns is not None:
-            self.output_window_ns += window
+        tokens = result.timed_output_tokens
+        if tokens is not None and tokens > 0 and window is not None and window > 0:
+            self.output_window_ns = (self.output_window_ns or 0) + window
+            self.timed_output_tokens = (self.timed_output_tokens or 0) + tokens
         has_text = result.has_text if result.has_text is not None else legacy_has_text
         if has_text and not self.has_text:
             self.has_text = True
@@ -55,5 +54,6 @@ class MessageStats:
             "revision": self.revision, "steps": self.steps,
             "last": asdict(self.last) if self.last is not None else None,
             "total": asdict(self.total) if self.total is not None else None,
-            "output_window_ns": self.output_window_ns, "first_text_ns": self.first_text_ns,
+            "timed_output_tokens": self.timed_output_tokens, "output_window_ns": self.output_window_ns,
+            "first_text_ns": self.first_text_ns,
         }

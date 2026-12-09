@@ -15,7 +15,7 @@ from ..tool_types import CustomToolPayload, PatchOperationPayload, ShellBatchPay
 from ..unified_exec import EXEC_COMMAND
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
-    history_groups, json_text, required_string, resource_segment, result_data, result_image,
+    history_groups, json_text, output_tokens_without, required_string, resource_segment, result_data, result_image,
     usage_counts, usage_detail, user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
@@ -333,6 +333,7 @@ class ResponsesAdapter(ModelAdapter):
         final_parts: dict[tuple[str | None, int], tuple[bytes, int | None]] = {}
         tool_names: dict[str, str] = {}
         has_calls = False
+        has_reasoning = False
 
         def message_id(item_id: object, index: object) -> str | None:
             keys: list[str | int] = []
@@ -368,6 +369,7 @@ class ResponsesAdapter(ModelAdapter):
             return result
 
         def measure_item(item: JsonObject, index: object, received: int | None) -> None:
+            nonlocal has_reasoning
             display_id = message_id(item.get("id"), index)
             kind = item.get("type")
             if kind == "message" and item.get("role") == "assistant":
@@ -402,6 +404,8 @@ class ResponsesAdapter(ModelAdapter):
                     )
                 ):
                     timing.covered = False
+            elif kind == "reasoning":
+                has_reasoning = True
             else:
                 timing.covered = False
 
@@ -497,13 +501,16 @@ class ResponsesAdapter(ModelAdapter):
                     usage = usage_counts(raw_usage, "input_tokens", "output_tokens", cached=usage_detail(
                         raw_usage, "input_tokens_details", "cached_tokens",
                     ))
+                    if reasoning is None and not has_reasoning:
+                        reasoning = 0
+                    tokens, window = timing.output_rate_sample(output_tokens_without(
+                        usage.output_tokens if usage is not None else None, reasoning,
+                    ))
                     yield Completed(
                         end_turn=end_turn if type(end_turn) is bool else not has_calls,
                         usage=usage,
                         first_text_ns=timing.first_text_delay(),
-                        output_window_ns=timing.output_window(
-                            usage is not None and bool(usage.output_tokens) and type(reasoning) is int and reasoning == 0,
-                        ),
+                        output_window_ns=window, timed_output_tokens=tokens,
                     )
                     return
                 case "response.failed":

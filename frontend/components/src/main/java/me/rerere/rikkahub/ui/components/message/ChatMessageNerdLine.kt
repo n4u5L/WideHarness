@@ -84,7 +84,9 @@ fun ChatMessageNerdLine(
         )
     }
     val hasText = remember(message.parts) { message.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() } }
-    val tps = stats.outputWindowNs?.takeIf { it > 0 }?.let { window -> stats.total?.output?.let { it * 1e9 / window } }
+    val tps = stats.outputWindowNs?.takeIf { it > 0 }?.let { window ->
+        stats.timedOutputTokens?.takeIf { it > 0 }?.let { it * 1e9 / window }
+    }
     val unknown = stringResource(R.string.chat_message_usage_unknown)
     val speed = tps?.let { "${it.fixedOne()} tok/s" } ?: "— tok/s"
     val firstText = stats.firstTextNs?.let { "${(it / 1e9).fixedOne()} s" } ?: unknown

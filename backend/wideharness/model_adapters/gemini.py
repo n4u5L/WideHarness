@@ -15,7 +15,7 @@ from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
-    history_groups, json_text, required_string, resource_segment, result_data, result_image, usage_counts,
+    history_groups, json_text, required_string, resource_segment, result_data, result_image, token_count, usage_counts,
     user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
@@ -244,7 +244,8 @@ class GeminiAdapter(ModelAdapter):
                 for raw in array(content.get("parts", []), "Gemini parts"):
                     part = as_object(raw, "Gemini part")
                     position += 1
-                    if finished or part.get("thought") is True:
+                    thought = part.get("thought") is True
+                    if finished:
                         timing.covered = False
                     if "functionCall" in part:
                         if reason not in (None, "FINISH_REASON_UNSPECIFIED", "STOP"):
@@ -255,20 +256,23 @@ class GeminiAdapter(ModelAdapter):
                         if call_id is None:
                             source = f"{response_id or message_id}:{position}"
                             call_id = "gemini_" + sha256(source.encode()).hexdigest()[:40]
-                        timing.output()
+                        if thought:
+                            timing.covered = False
+                        else:
+                            timing.output()
                         pending.append(self.call(
                             request, tools, part, name=call.get("name"), call_id=call_id,
                             arguments=json_text(args),
                         ))
                         has_calls = True
-                    elif part.get("thought") is not True and isinstance(part.get("text"), str) and part["text"]:
+                    elif not thought and isinstance(part.get("text"), str) and part["text"]:
                         timing.output()
                         if timing.first_text_ns is None and part["text"].strip():
                             timing.text(timing.received_ns)
                         pending.append(self.text(request, part, part["text"], message_id=message_id))
                         yield AssistantTextDelta(message_id, part["text"])
                     else:
-                        if any(value for key, value in part.items() if key not in ("text", "thoughtSignature")):
+                        if not thought and any(value for key, value in part.items() if key not in ("text", "thoughtSignature")):
                             timing.covered = False
                         pending.append(self.opaque(request, part))
                 if reason not in (None, "FINISH_REASON_UNSPECIFIED"):
@@ -279,18 +283,14 @@ class GeminiAdapter(ModelAdapter):
                     pending.clear()
                     if reason == "MAX_TOKENS":
                         await _raise_output_limit(events, usage)
-                    if not finished and timing.first_output_ns is not None:
-                        timing.output()
                     finished = True
         if finished:
             for item in pending:
                 yield item
             counts = _gemini_usage(usage)
-            thought_tokens = usage.get("thoughtsTokenCount", 0)
+            tokens, window = timing.output_rate_sample(token_count(usage.get("candidatesTokenCount")))
             yield Completed(
                 end_turn=not has_calls,
                 usage=counts, first_text_ns=timing.first_text_delay(),
-                output_window_ns=timing.output_window(
-                    counts is not None and bool(counts.output_tokens) and type(thought_tokens) is int and thought_tokens == 0,
-                ),
+                output_window_ns=window, timed_output_tokens=tokens,
             )

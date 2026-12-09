@@ -112,6 +112,17 @@ def token_count(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
 
 
+def output_tokens_without(output_tokens: int | None, *excluded: object) -> int | None:
+    if output_tokens is None:
+        return None
+    for value in excluded:
+        tokens = token_count(value)
+        if tokens is None:
+            return None
+        output_tokens -= tokens
+    return output_tokens if output_tokens >= 0 else None
+
+
 def usage_detail(data: object, key: str, field: str) -> object:
     details = data.get(key) if isinstance(data, dict) else None
     return details.get(field) if isinstance(details, dict) else None
@@ -513,7 +524,7 @@ class ModelAdapter(ABC):
         path = self.request_path(request)
         tools = WireTools(request.tools)
         payload = self.request_body(request, tools)
-        timing = StreamTiming(covered=self.base_url == self.default_base_url)
+        timing = StreamTiming()
         events = stream_sse(
             self._client(), self.base_url + path, self.request_headers(), payload, params=self.native_stream_query,
             require_framed_eof=self.native_framed_eof, timing=timing,

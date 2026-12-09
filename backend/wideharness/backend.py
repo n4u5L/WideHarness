@@ -383,12 +383,16 @@ class Backend:
     def submit_turn(
         self, *, thread_id: str, turn_id: str, connection_id: str, protocol: ModelProtocol | str,
         model_id: str, api_key: str | None = None, base_url: str | None = None,
-        headers: dict[str, str] | None = None, **options: Any,
+        headers: dict[str, str] | None = None, model_display_name: str | None = None,
+        chat_model_selection: dict[str, str] | None = None, **options: Any,
     ) -> dict[str, Any]:
         """Submit a turn with an explicit connection without changing an active turn."""
         self._require_open()
         submission = _TurnInput(**options)
         selection = ModelSelection(connection_id=connection_id, model_id=model_id)
+        chat_model = ModelSelection(**chat_model_selection) if chat_model_selection is not None else None
+        if model_display_name is not None and not isinstance(model_display_name, str):
+            raise TypeError("model_display_name must be a string")
         protocol = ModelProtocol(protocol)
         client = create_model_client(
             protocol, connection_id=connection_id, api_key=api_key, base_url=base_url,
@@ -407,7 +411,10 @@ class Backend:
             session = self._start_thread(thread_id, selection, None, True, False)
             created = True
         try:
-            receipt = self._start_turn(session, selection, client, turn_id, submission, fingerprint)
+            receipt = self._start_turn(
+                session, selection, client, turn_id, submission, fingerprint,
+                chat_model=chat_model, model_display_name=model_display_name,
+            )
         except BaseException:
             if created:
                 self._threads.remove_thread(thread_id)
@@ -435,7 +442,8 @@ class Backend:
 
     def _start_turn(
         self, session: Session, selection: ModelSelection, client: ModelAdapter,
-        turn_id: str, submission: _TurnInput, fingerprint: str,
+        turn_id: str, submission: _TurnInput, fingerprint: str, *,
+        chat_model: ModelSelection | None = None, model_display_name: str | None = None,
     ) -> dict[str, Any]:
         thread_id = session.thread_id
         if not session.working_directory.is_dir():
@@ -466,10 +474,12 @@ class Backend:
             raise ValueError("当前模型不支持图片")
         self._store.begin_turn(
             thread_id, turn_id, user_input=user_input, display=display, title=submission.title,
+            chat_model_selection=asdict(chat_model) if chat_model is not None else None,
             reasoning_level=submission.chat_reasoning_level, workspace_id=submission.workspace_id, context={
                 "submission": fingerprint,
                 "session_id": turn.session_id, "cwd": str(turn.working_directory),
                 "model_selection": asdict(selection), "protocol": getattr(client, "protocol", None),
+                "model_display_name": model_display_name,
                 "reasoning_level": reasoning_level,
                 "shell_tools": session.tool_policy.allowed_tools != frozenset(),
                 "tool_policy": session.tool_policy.as_data(),
@@ -618,7 +628,9 @@ class Backend:
 
     def _read_history(self, snapshot: ThreadStore, thread_id: str) -> Iterator[dict[str, Any]]:
         for message in snapshot.messages(thread_id):
-            yield {"message": {key: message[key] for key in ("id", "role", "display", "favorite", "created_at")}}
+            yield {"message": {key: message[key] for key in (
+                "id", "role", "display", "favorite", "created_at", "model_selection", "model_display_name",
+            )}}
             saved = message["display"] is not None
             if saved and message["role"] != "assistant":
                 continue
@@ -645,9 +657,13 @@ class Backend:
         self._store.save_message(thread_id, display, text, title=title, workspace_id=workspace_id)
         self._invalidate_history(thread_id)
 
-    def update_conversation(self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None) -> None:
+    def update_conversation(
+        self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None,
+        model_selection: dict[str, str] | None = None,
+    ) -> None:
         self._require_open()
-        self._store.update_thread(thread_id, title, pinned, reasoning_level)
+        selection = asdict(ModelSelection(**model_selection)) if model_selection is not None else None
+        self._store.update_thread(thread_id, title, pinned, reasoning_level, selection)
 
     def set_favorite(self, thread_id: str, message_id: str, favorite: bool) -> None:
         self._require_open()

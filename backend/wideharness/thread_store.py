@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS threads (
     title TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
     reasoning_level TEXT,
+    model_selection TEXT,
     cwd TEXT,
     session_id TEXT,
     shell_tools INTEGER,
@@ -136,8 +137,19 @@ class ThreadStore:
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.executescript(_SCHEMA)
-            if not any(row[1] == "tool_policy" for row in self._db.execute("PRAGMA table_info(threads)")):
+            columns = {row[1] for row in self._db.execute("PRAGMA table_info(threads)")}
+            if "tool_policy" not in columns:
                 self._db.execute("ALTER TABLE threads ADD COLUMN tool_policy TEXT")
+            if "model_selection" not in columns:
+                with self._db:
+                    self._db.execute("BEGIN IMMEDIATE")
+                    self._db.execute("ALTER TABLE threads ADD COLUMN model_selection TEXT")
+                    self._db.execute(
+                        """UPDATE threads SET model_selection = (
+                               SELECT json_extract(context, '$.model_selection') FROM turns
+                               WHERE thread_id = threads.id ORDER BY started_at DESC, rowid DESC LIMIT 1
+                           )""",
+                    )
         except BaseException:
             self._db.close()
             raise
@@ -203,13 +215,16 @@ class ThreadStore:
 
     def threads(self) -> Iterator[dict[str, Any]]:
         for row in self._db.execute(
-            """SELECT threads.id, title, pinned, reasoning_level, membership.workspace_id, (
+            """SELECT threads.id, title, pinned, reasoning_level, model_selection, membership.workspace_id, (
                    SELECT substr(search_text, 1, 72) FROM messages WHERE thread_id = threads.id
                    AND search_text <> '' ORDER BY seq DESC LIMIT 1
                ) AS preview FROM threads LEFT JOIN thread_workspaces AS membership ON membership.thread_id = threads.id
                ORDER BY threads.seq DESC""",
         ):
-            yield dict(row)
+            thread = dict(row)
+            if thread["model_selection"] is not None:
+                thread["model_selection"] = json.loads(thread["model_selection"])
+            yield thread
 
     def workspaces(self) -> Iterator[dict[str, Any]]:
         for row in self._db.execute("SELECT id, name FROM workspaces ORDER BY seq"):
@@ -291,7 +306,7 @@ class ThreadStore:
     def begin_turn(
         self, thread_id: str, turn_id: str, *, context: dict[str, Any], user_input: UserMessage,
         display: dict[str, Any] | None = None, title: str = "", reasoning_level: str | None = None,
-        workspace_id: str | None = None,
+        workspace_id: str | None = None, chat_model_selection: dict[str, str] | None = None,
     ) -> None:
         with self._db:
             self._ensure_thread(thread_id, workspace_id)
@@ -304,10 +319,11 @@ class ThreadStore:
                 raise ValueError("turn or user message ID already identifies a message")
             self._db.execute(
                 """UPDATE threads SET title = CASE WHEN title = '' THEN ? ELSE title END,
-                   reasoning_level = coalesce(?, reasoning_level), cwd = ?, session_id = ?, shell_tools = ?,
-                   tool_policy = ?
+                   reasoning_level = coalesce(?, reasoning_level), model_selection = coalesce(model_selection, ?),
+                   cwd = ?, session_id = ?, shell_tools = ?, tool_policy = ?
                    WHERE id = ?""",
-                (title, reasoning_level, context["cwd"], context["session_id"], context["shell_tools"],
+                (title, reasoning_level, _json(chat_model_selection) if chat_model_selection is not None else None,
+                 context["cwd"], context["session_id"], context["shell_tools"],
                  _json(context["tool_policy"]), thread_id),
             )
             self._db.execute(
@@ -487,12 +503,19 @@ class ThreadStore:
 
     def messages(self, thread_id: str) -> Iterator[dict[str, Any]]:
         for row in self._db.execute(
-            "SELECT seq, id, role, display, favorite, created_at FROM messages WHERE thread_id = ? ORDER BY seq",
+            """SELECT messages.seq, messages.id, role, display, favorite, messages.created_at,
+                      json_extract(turns.context, '$.model_selection') AS model_selection,
+                      json_extract(turns.context, '$.model_display_name') AS model_display_name
+               FROM messages LEFT JOIN turns ON turns.thread_id = messages.thread_id
+                   AND turns.id = messages.turn_id AND messages.role = 'assistant'
+               WHERE messages.thread_id = ? ORDER BY messages.seq""",
             (thread_id,),
         ):
             message = dict(row)
             if row["display"] is not None:
                 message["display"] = json.loads(row["display"])
+            if row["model_selection"] is not None:
+                message["model_selection"] = json.loads(row["model_selection"])
             yield message
 
     def display_items(self, message_seq: int, *, display_saved: bool = False) -> Iterator[tuple[int, ConversationItem]]:
@@ -530,11 +553,16 @@ class ThreadStore:
                 self._db.execute("UPDATE items SET kind = ?, data = ? WHERE seq = ?", (kind, _json(data), first[0]))
                 self._db.execute("DELETE FROM items WHERE message_seq = ? AND seq > ?", (message_seq, first[0]))
 
-    def update_thread(self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None) -> None:
+    def update_thread(
+        self, thread_id: str, title: str, pinned: bool, reasoning_level: str | None,
+        model_selection: dict[str, str] | None = None,
+    ) -> None:
         with self._db:
             self._db.execute(
-                "UPDATE threads SET title = ?, pinned = ?, reasoning_level = ? WHERE id = ?",
-                (title, pinned, reasoning_level, thread_id),
+                """UPDATE threads SET title = ?, pinned = ?, reasoning_level = ?,
+                   model_selection = coalesce(?, model_selection) WHERE id = ?""",
+                (title, pinned, reasoning_level, _json(model_selection) if model_selection is not None else None,
+                 thread_id),
             )
 
     def set_favorite(self, thread_id: str, message_id: str, favorite: bool) -> None:
@@ -562,9 +590,9 @@ class ThreadStore:
             if boundary is None:
                 raise ValueError("unknown fork message")
             self._db.execute(
-                """INSERT INTO threads (id, title, pinned, reasoning_level, cwd, session_id, shell_tools,
+                """INSERT INTO threads (id, title, pinned, reasoning_level, model_selection, cwd, session_id, shell_tools,
                    tool_policy, forked_from, created_at)
-                   SELECT ?, title, pinned, reasoning_level, cwd, ?, shell_tools, tool_policy, id, ?
+                   SELECT ?, title, pinned, reasoning_level, model_selection, cwd, ?, shell_tools, tool_policy, id, ?
                    FROM threads WHERE id = ?""",
                 (target, target, _timestamp(), source),
             )

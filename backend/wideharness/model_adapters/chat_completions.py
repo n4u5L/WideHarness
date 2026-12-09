@@ -14,7 +14,7 @@ from ..model_info import ReasoningLevel
 from ..tool_types import ToolCall
 from ._common import (
     AssistantResponse, ModelAdapter, WireTools, array, as_object, call_arguments,
-    history_groups, json_text, resource_segment, result_data, result_image,
+    history_groups, json_text, output_tokens_without, resource_segment, result_data, result_image,
     usage_counts, usage_detail, user_images, user_text, wire_name,
 )
 from ._sse import JsonObject, ModelAPIError, NativeEvent, NativeResponse, StreamTiming, api_error
@@ -25,6 +25,8 @@ _THINKING_TYPE_HOSTS = frozenset({
     "token-plan-cn.xiaomimimo.com", "api.moonshot.cn", "api.deepseek.com",
 })
 _REASONING_REPLAY_HOSTS = frozenset({"api.moonshot.cn", "api.deepseek.com"})
+_REASONING_DELTA_FIELDS = frozenset({"reasoning_content", "reasoning", "reasoning_details"})
+_KNOWN_DELTA_FIELDS = _REASONING_DELTA_FIELDS | {"role", "content", "refusal", "tool_calls"}
 _SILICONFLOW_THINKING_MODELS = frozenset({
     "Pro/moonshotai/Kimi-K2.5", "Pro/zai-org/GLM-5", "Pro/zai-org/GLM-5.1",
     "Pro/zai-org/GLM-4.7", "deepseek-ai/DeepSeek-V3.2", "Pro/deepseek-ai/DeepSeek-V3.2",
@@ -253,7 +255,8 @@ class ChatCompletionsAdapter(ModelAdapter):
         calls: dict[int, _Call] = {}
         finish_reason = None
         usage = None
-        matched = False
+        output_details = None
+        has_reasoning = False
         received_done = False
         async for event in events:
             if event is None:
@@ -264,7 +267,7 @@ class ChatCompletionsAdapter(ModelAdapter):
             choices = array(event.get("choices", []), "Chat Completions choices")
             raw_usage = event.get("usage")
             final_usage = finish_reason is not None and not choices and raw_usage is not None
-            inline_final_usage = self.base_url != self.default_base_url and raw_usage is not None and any(
+            inline_final_usage = raw_usage is not None and any(
                 isinstance(choice, dict) and choice.get("index", 0) == 0 and choice.get("finish_reason") is not None
                 for choice in choices
             )
@@ -272,12 +275,7 @@ class ChatCompletionsAdapter(ModelAdapter):
                 usage = usage_counts(raw_usage, "prompt_tokens", "completion_tokens", cached=usage_detail(
                     raw_usage, "prompt_tokens_details", "cached_tokens",
                 ))
-                details = raw_usage.get("completion_tokens_details") if isinstance(raw_usage, dict) else None
-                matched = final_usage and usage is not None and bool(usage.output_tokens) and isinstance(details, dict) and all(
-                    type(details.get(key, 0)) is int and details.get(key, 0) == 0 for key in (
-                        "reasoning_tokens", "audio_tokens", "rejected_prediction_tokens",
-                    )
-                )
+                output_details = raw_usage.get("completion_tokens_details") if isinstance(raw_usage, dict) else None
             for choice in choices:
                 choice = as_object(choice, "Chat Completions choice")
                 if choice.get("index", 0) != 0:
@@ -286,7 +284,8 @@ class ChatCompletionsAdapter(ModelAdapter):
                 if finish_reason is not None:
                     raise ModelAPIError("Chat Completions delivered a choice after it finished")
                 delta = as_object(choice.get("delta", {}), "Chat Completions choice delta")
-                if any(value for key, value in delta.items() if key not in ("role", "content", "refusal", "tool_calls")):
+                has_reasoning |= any(delta.get(key) for key in _REASONING_DELTA_FIELDS)
+                if any(value for key, value in delta.items() if key not in _KNOWN_DELTA_FIELDS):
                     timing.covered = False
                 for key, fragments in (("content", text), ("refusal", refusal)):
                     fragment = delta.get(key)
@@ -315,8 +314,6 @@ class ChatCompletionsAdapter(ModelAdapter):
                 finish_reason = choice.get("finish_reason")
                 if finish_reason is None:
                     continue
-                if timing.first_output_ns is not None:
-                    timing.output()
                 if text or refusal or reasoning:
                     native: JsonObject = {}
                     if text:
@@ -350,7 +347,15 @@ class ChatCompletionsAdapter(ModelAdapter):
                 elif calls:
                     raise ModelAPIError("Chat Completions stopped with unfinished tool calls")
         if received_done and finish_reason is not None:
+            details = {} if output_details is None else output_details
+            output_tokens = None
+            if usage is not None and isinstance(details, dict):
+                output_tokens = output_tokens_without(
+                    usage.output_tokens, details.get("reasoning_tokens", None if has_reasoning else 0),
+                    details.get("audio_tokens", 0), details.get("rejected_prediction_tokens", 0),
+                )
+            tokens, window = timing.output_rate_sample(output_tokens)
             yield Completed(
                 end_turn=finish_reason != "tool_calls", usage=usage, first_text_ns=timing.first_text_delay(),
-                output_window_ns=timing.output_window(matched),
+                output_window_ns=window, timed_output_tokens=tokens,
             )
